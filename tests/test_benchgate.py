@@ -1,5 +1,6 @@
 import ast
 import csv
+import errno
 import io
 import json
 import os
@@ -1287,3 +1288,244 @@ class CommandLineTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+
+class OutputDeliveryTests(unittest.TestCase):
+    """A verdict is only useful when the complete report can be written."""
+
+    baseline = EXAMPLES / "baseline.csv"
+    passing = EXAMPLES / "boundary.csv"
+    failing = EXAMPLES / "candidate.csv"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        folder = TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.large = Path(folder.name) / "large.csv"
+        # Exceed normal pipe capacity without relying on the reader's timing.
+        with cls.large.open("w", encoding="utf-8") as file:
+            file.write("metric,value,direction\n")
+            for index in range(32):
+                file.write(f"{index}{'x' * 65536},1,lower\n")
+
+    def command(self, *args: object, unbuffered: bool = False) -> list[str]:
+        flags = ["-u"] if unbuffered else []
+        return [sys.executable, "-B", "-E", *flags, str(APP), *map(str, args)]
+
+    def assert_output_failure(self, code: int, stderr: str) -> None:
+        self.assertEqual(code, 3, stderr[:500])
+        self.assertEqual(len(stderr.splitlines()), 1, stderr[:500])
+        self.assertIn("output", stderr.lower())
+        self.assertNotIn("Traceback", stderr)
+        self.assertNotIn("Exception ignored", stderr)
+
+    def test_help_explains_output_failure(self) -> None:
+        result = subprocess.run(
+            self.command("--help"), capture_output=True, text=True, timeout=30
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertRegex(" ".join(result.stdout.lower().split()), r"3 \w* ?output")
+
+    def test_closed_pipe(self) -> None:
+        for before, after, unbuffered in (
+            (self.baseline, self.passing, False),
+            (self.baseline, self.failing, True),
+            (self.large, self.large, False),
+        ):
+            for mode in ((), ("--json",)):
+                with self.subTest(file=after.name, unbuffered=unbuffered, mode=mode):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    with os.fdopen(write_fd, "wb") as sink:
+                        result = subprocess.run(
+                            self.command(before, after, *mode, unbuffered=unbuffered),
+                            stdout=sink, stderr=subprocess.PIPE, text=True, timeout=30,
+                        )
+                    self.assert_output_failure(result.returncode, result.stderr)
+                    if os.name == "nt":
+                        self.assertIn("pipe", result.stderr.lower())
+
+    def test_reader_closes_after_prefix(self) -> None:
+        for mode in ((), ("--json",)):
+            with self.subTest(mode=mode), subprocess.Popen(
+                self.command(self.large, self.large, *mode),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as child:
+                try:
+                    # A second process gives the prefix read its own deadline.
+                    reader = subprocess.run(
+                        [sys.executable, "-B", "-c",
+                         "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read(32))"],
+                        stdin=child.stdout, capture_output=True, check=True, timeout=30,
+                    )
+                    child.stdout.close()
+                    self.assertEqual(len(reader.stdout), 32)
+                    child.wait(timeout=30)
+                    self.assert_output_failure(
+                        child.returncode, child.stderr.read().decode(errors="replace")
+                    )
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
+    @unittest.skipUnless(
+        hasattr(os, "set_blocking") and hasattr(os, "get_blocking"),
+        "this interpreter cannot configure and detect nonblocking pipes",
+    )
+    def test_nonblocking_pipe_is_rejected_before_writing(self) -> None:
+        for unbuffered in (False, True):
+            for mode in ((), ("--json",)):
+                with self.subTest(unbuffered=unbuffered, mode=mode):
+                    read_fd, write_fd = os.pipe()
+                    with os.fdopen(read_fd, "rb") as reader:
+                        with os.fdopen(write_fd, "wb") as sink:
+                            os.set_blocking(write_fd, False)
+                            result = subprocess.run(
+                                self.command(self.large, self.large, *mode, unbuffered=unbuffered),
+                                stdout=sink, stderr=subprocess.PIPE, text=True, timeout=30,
+                            )
+                        delivered = len(reader.read())
+                    self.assertEqual((result.returncode, delivered), (3, 0), result.stderr[:500])
+                    self.assert_output_failure(result.returncode, result.stderr)
+
+    def test_drained_pipe_delivers_one_complete_report(self) -> None:
+        for mode, formatter in (((), format_text_report), (("--json",), format_json_report)):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    self.command(self.large, self.large, *mode),
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                values = load_measurements(self.large)
+                expected = formatter(compare_measurements(values, values)) + "\n"
+                self.assertTrue(result.stdout == expected, "truncated or duplicated report")
+                if mode:
+                    self.assertEqual(len(json.loads(result.stdout)["metrics"]), 32)
+
+    def test_write_and_flush_failures_override_verdict(self) -> None:
+        for operation in ("write", "flush"):
+            for error in (
+                BrokenPipeError(errno.EPIPE, "broken pipe"),
+                BlockingIOError(errno.EAGAIN, "would block"),
+                OSError(errno.ENOSPC, "disk full"),
+                OSError(errno.EIO, "device error"),
+            ):
+                with self.subTest(operation=operation, error=error):
+                    out, err = io.StringIO(), io.StringIO()
+                    with (
+                        patch.object(out, operation, side_effect=error) as failure,
+                        redirect_stdout(out), redirect_stderr(err),
+                    ):
+                        code = benchgate.main([str(self.baseline), str(self.failing), "--json"])
+                    self.assert_output_failure(code, err.getvalue())
+                    failure.assert_called_once()
+                    self.assertFalse(out.closed)
+                    if operation == "flush":
+                        self.assertEqual(json.loads(out.getvalue())["regressions"], ["latency_ms"])
+                    if error.errno == errno.ENOSPC:
+                        self.assertIn("disk full", err.getvalue())
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and Path("/dev/full").exists(),
+                         "requires the Linux /dev/full device")
+    def test_real_disk_full(self) -> None:
+        for path in (self.baseline, self.large):
+            with self.subTest(path=path.name), open("/dev/full", "wb") as sink:
+                result = subprocess.run(
+                    self.command(path, path), stdout=sink, stderr=subprocess.PIPE,
+                    text=True, timeout=30,
+                )
+                self.assert_output_failure(result.returncode, result.stderr)
+
+    def test_short_write_is_not_retried(self) -> None:
+        out, err = WriteOnlyStream(), io.StringIO()
+        with (
+            patch.object(out, "write", return_value=5) as write,
+            redirect_stdout(out), redirect_stderr(err),
+        ):
+            code = benchgate.main([str(self.baseline), str(self.passing)])
+        self.assert_output_failure(code, err.getvalue())
+        write.assert_called_once()
+
+    def test_unavailable_output_stream(self) -> None:
+        closed = io.StringIO()
+        closed.close()
+        # A stream may still be open after its backing descriptor becomes invalid.
+        invalid = io.StringIO()
+        with patch.object(invalid, "fileno", return_value=2**30):
+            for out in (None, closed, invalid):
+                with (
+                    self.subTest(out=out), redirect_stdout(out),
+                    redirect_stderr(io.StringIO()) as err,
+                ):
+                    code = benchgate.main([str(self.baseline), str(self.passing)])
+                    self.assert_output_failure(code, err.getvalue())
+
+    def test_closed_stdout_does_not_mask_input_errors(self) -> None:
+        closed = io.StringIO()
+        closed.close()
+        missing = self.baseline.with_name("absent.csv")
+        # Exercise automatic color detection even in a non-interactive test runner.
+        with patch.dict(os.environ), redirect_stdout(closed):
+            for key in ("NO_COLOR", "FORCE_COLOR", "PYTHON_COLORS"):
+                os.environ.pop(key, None)
+            for mode in ((), ("--json",)):
+                with self.subTest(mode=mode), redirect_stderr(io.StringIO()) as err:
+                    code = benchgate.main([str(self.baseline), str(missing), *mode])
+                    self.assertEqual(code, 2)
+                    self.assertIn(missing.name, err.getvalue())
+
+    def test_read_only_output_descriptor(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "output"
+            path.write_bytes(b"unchanged")
+            with path.open("rb") as sink:
+                result = subprocess.run(
+                    self.command(self.baseline, self.passing), stdout=sink,
+                    stderr=subprocess.PIPE, text=True, timeout=30,
+                )
+            self.assert_output_failure(result.returncode, result.stderr)
+            self.assertEqual(path.read_bytes(), b"unchanged")
+
+    def test_failed_diagnostic_preserves_status(self) -> None:
+        for after, expected in ((self.baseline.with_name("absent.csv"), 2), (self.passing, 3)):
+            with self.subTest(expected=expected):
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    patch.object(out, "write", side_effect=BrokenPipeError()),
+                    patch.object(err, "flush", side_effect=BrokenPipeError()),
+                    redirect_stdout(out), redirect_stderr(err),
+                ):
+                    code = benchgate.main([str(self.baseline), str(after)])
+                self.assertEqual(code, expected)
+                self.assertEqual(len(err.getvalue().splitlines()), 1)
+
+    def test_closed_stderr_preserves_input_error(self) -> None:
+        for args in ((), (self.baseline, self.baseline.with_name("absent.csv"))):
+            with self.subTest(args=args):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                with os.fdopen(write_fd, "wb") as sink:
+                    result = subprocess.run(
+                        self.command(*args), stdout=subprocess.PIPE, stderr=sink, timeout=30,
+                    )
+                self.assertEqual((result.returncode, result.stdout), (2, b""))
+
+    def test_unrelated_errors_propagate(self) -> None:
+        args = [str(self.baseline), str(self.passing)]
+        for name in ("_parse_value", "compare_measurements", "format_text_report"):
+            with self.subTest(name=name), patch.object(
+                benchgate, name, side_effect=RuntimeError("programming error")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "programming error"):
+                    benchgate.main(args)
+        for name in ("compare_measurements", "format_text_report"):
+            with self.subTest(name=name), patch.object(
+                benchgate, name, side_effect=OSError(errno.EINVAL, "not a pipe")
+            ):
+                with self.assertRaisesRegex(OSError, "not a pipe"):
+                    benchgate.main(args)
+        for error in (RuntimeError("defect"), OSError(errno.EINVAL, "not a pipe")):
+            with self.subTest(error=error), redirect_stdout(io.StringIO()) as out:
+                with patch.object(out, "write", side_effect=error):
+                    with self.assertRaises(type(error)):
+                        benchgate.main(args)

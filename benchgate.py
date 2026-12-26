@@ -2,11 +2,15 @@
 
 import argparse
 import csv
+import errno
 import json
+import os
+import stat
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import MAX_EMAX, MIN_EMIN, Decimal, InvalidOperation, localcontext
+from functools import partial
 from pathlib import Path
 from typing import TextIO
 
@@ -265,17 +269,29 @@ def format_json_report(comparisons: list[Comparison]) -> str:
 EXIT_NO_REGRESSION = 0
 EXIT_REGRESSION = 1
 EXIT_INVALID_INPUT = 2
+EXIT_OUTPUT_FAILURE = 3
 
 
 def _build_parser() -> argparse.ArgumentParser:
     """Describe the command-line arguments."""
+    options = {}
+    if sys.version_info >= (3, 14) and (
+        sys.stdout is None or getattr(sys.stdout, "closed", False)
+    ):
+        # The formatter probes stdout before argparse applies the parser's color flag.
+        options["color"] = False
+        options["formatter_class"] = partial(argparse.HelpFormatter, color=False)
     parser = argparse.ArgumentParser(
         description=(
             "Compare two benchmark CSV files and report each metric that is "
             "more than 5% worse in the candidate."
         ),
-        epilog="Exit status: 0 no regression, 1 regression, 2 invalid input or usage.",
+        epilog=(
+            "Exit status: 0 no regression, 1 regression, 2 invalid input or usage, "
+            "3 report output failed."
+        ),
         allow_abbrev=False,
+        **options,
     )
     parser.add_argument("baseline", type=Path, help="CSV file with reference measurements")
     parser.add_argument("candidate", type=Path, help="CSV file with measurements to check")
@@ -299,17 +315,62 @@ def _load_input(path: Path) -> dict[str, Measurement]:
         raise InputError(f"{path}: cannot read input: {reason}") from error
 
 
-def _write_text(stream: TextIO, text: str) -> None:
-    """Write text, escaping characters that the stream's encoding cannot represent."""
+def _discard_failed_buffer(stream: TextIO, fd: int | None) -> None:
+    """Keep the CLI's shutdown flush from retrying a failed standard descriptor."""
+    if __name__ != "__main__":
+        return
+    if (stream is sys.__stdout__ and fd == 1) or (stream is sys.__stderr__ and fd == 2):
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), fd)
+
+
+def _write_text(stream: TextIO | None, text: str) -> str | None:
+    """Write once and flush, returning a diagnostic reason on delivery failure."""
+    if stream is None or getattr(stream, "closed", False):
+        return "stream unavailable"
     encoding = getattr(stream, "encoding", None)
     if encoding:
         text = text.encode(encoding, errors="backslashreplace").decode(encoding)
-    stream.write(text)
+
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError):
+        fd = None  # Write-only streams and StringIO need no descriptor.
+
+    windows_pipe = False
+    try:
+        if fd is not None:
+            # Windows supports get_blocking only on pipes, starting in Python 3.12.
+            windows_pipe = os.name == "nt" and stat.S_ISFIFO(os.fstat(fd).st_mode)
+            get_blocking = getattr(os, "get_blocking", None)
+            # An unbuffered text wrapper can claim a full write after losing bytes.
+            if get_blocking and (os.name != "nt" or windows_pipe) and not get_blocking(fd):
+                return "nonblocking output is unsupported"
+        if text and stream.write(text) != len(text):
+            raise OSError("incomplete write")
+        flush = getattr(stream, "flush", None)
+        if flush is not None:
+            flush()
+    except OSError as error:
+        # Windows can report EINVAL when the pipe's reader has already gone.
+        if error.errno == errno.EINVAL and not windows_pipe:
+            raise
+        _discard_failed_buffer(stream, fd)
+        if isinstance(error, BrokenPipeError) or error.errno == errno.EINVAL:
+            return "pipe closed or unavailable"
+        return error.strerror or str(error) or type(error).__name__
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
     """Run the command line and return its exit status."""
-    arguments = _build_parser().parse_args(argv)
+    try:
+        arguments = _build_parser().parse_args(argv)
+    except SystemExit as request:
+        if request.code == EXIT_INVALID_INPUT:
+            # argparse wrote the usage message itself. Finish its buffered output.
+            _write_text(sys.stderr, "")
+        raise
     try:
         comparisons = compare_measurements(
             _load_input(arguments.baseline), _load_input(arguments.candidate)
@@ -319,7 +380,11 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_INVALID_INPUT
 
     formatter = format_json_report if arguments.json else format_text_report
-    _write_text(sys.stdout, formatter(comparisons) + "\n")
+    report = formatter(comparisons) + "\n"
+    failure = _write_text(sys.stdout, report)
+    if failure is not None:
+        _write_text(sys.stderr, f"benchgate: report output failed: {failure}\n")
+        return EXIT_OUTPUT_FAILURE
     if any(comparison.regressed for comparison in comparisons):
         return EXIT_REGRESSION
     return EXIT_NO_REGRESSION
