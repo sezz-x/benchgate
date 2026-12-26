@@ -1,5 +1,10 @@
+import ast
 import csv
+import io
+import json
+import re
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError
 from decimal import (
     MAX_EMAX,
@@ -8,6 +13,7 @@ from decimal import (
     Decimal,
     Inexact,
     InvalidOperation,
+    Rounded,
     getcontext,
     localcontext,
 )
@@ -19,8 +25,11 @@ from benchgate import (
     Comparison,
     InputError,
     Measurement,
+    _display_name,
     _validate_compatibility,
     compare_measurements,
+    format_json_report,
+    format_text_report,
     load_measurements,
 )
 
@@ -540,3 +549,346 @@ class ComparisonTests(unittest.TestCase):
                     with self.assertRaisesRegex(InputError, problem):
                         compare_measurements(baseline, candidate)
                     value.assert_not_called()
+
+
+def make_comparison(
+    metric: str,
+    before: str,
+    after: str,
+    direction: str = "lower",
+    regressed: bool = False,
+) -> Comparison:
+    return Comparison(
+        metric,
+        Measurement(Decimal(before), direction, 2),
+        Measurement(Decimal(after), direction, 3),
+        regressed,
+    )
+
+
+TEXT_HEADINGS = ["Metric", "Baseline", "Candidate", "Direction", "Result"]
+
+# Inputs paired with the exact text Decimal produces for them.
+DECIMAL_DISPLAYS = (
+    ("0.90", "0.90"),
+    ("12.3000", "12.3000"),
+    ("100.0", "100.0"),
+    (
+        "0.123456789012345678901234567890123450",
+        "0.123456789012345678901234567890123450",
+    ),
+    ("1e2", "1E+2"),
+    ("0.0000001", "1E-7"),
+    ("1e+1000000", "1E+1000000"),
+    ("1e-1000000", "1E-1000000"),
+    (f"9.99e{MAX_EMAX}", f"9.99E+{MAX_EMAX}"),
+    (f"1e{MIN_ETINY}", f"1E{MIN_ETINY}"),
+)
+
+# Each name holds a character that could break rows, columns or terminal state.
+CONTROL_NAMES = (
+    "line\nbreak",
+    "carriage\rreturn",
+    "crlf\r\nname",
+    "tab\tname",
+    "escape\x1b[31mred",
+    "bell\x07",
+    "null\x00byte",
+    "next\x85line",
+    "file\x1cseparator",
+    "line\u2028separator",
+    "paragraph\u2029separator",
+    "bidi\u202eoverride",
+    "nbsp\xa0space",
+)
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Deliberately unsorted, with two simultaneous regressions.
+        self.comparisons = [
+            make_comparison("throughput", "200", "190", "higher", False),
+            make_comparison("latency_ms", "100", "106", "lower", True),
+            make_comparison("accuracy", "0.90", "0.80", "higher", True),
+        ]
+
+    def text_lines(self, comparisons: list[Comparison]) -> list[str]:
+        report = format_text_report(comparisons)
+        self.assertIsInstance(report, str)
+        self.assertFalse(report.endswith("\n"))
+        return report.split("\n")
+
+    def assert_row(self, line: str, *cells: str) -> None:
+        pattern = r"\s+".join(re.escape(cell) for cell in cells)
+        self.assertRegex(line, f"^{pattern}$")
+
+    def json_report(self, comparisons: list[Comparison]) -> dict:
+        output = format_json_report(comparisons)
+        self.assertIsInstance(output, str)
+        self.assertTrue(output.isascii(), output)
+        self.assertEqual(output, output.strip())
+        report, end = json.JSONDecoder().raw_decode(output)
+        self.assertEqual(end, len(output), "nothing may follow the JSON object")
+        self.assertIsInstance(report, dict)
+        return report
+
+    def test_text_headings_and_sorted_rows_with_multiple_regressions(self) -> None:
+        lines = self.text_lines(self.comparisons)
+
+        self.assertEqual(lines[0].split(), TEXT_HEADINGS)
+        self.assertEqual(len(lines), 4)
+        self.assert_row(lines[1], "accuracy", "0.90", "0.80", "higher", "FAIL")
+        self.assert_row(lines[2], "latency_ms", "100", "106", "lower", "FAIL")
+        self.assert_row(lines[3], "throughput", "200", "190", "higher", "PASS")
+
+    def test_text_without_regressions(self) -> None:
+        comparisons = [
+            make_comparison("b", "1", "1", "higher"),
+            make_comparison("a", "2", "1", "lower"),
+        ]
+        lines = self.text_lines(comparisons)
+
+        self.assert_row(lines[1], "a", "2", "1", "lower", "PASS")
+        self.assert_row(lines[2], "b", "1", "1", "higher", "PASS")
+        self.assertNotIn("FAIL", "\n".join(lines))
+
+    def test_text_columns_are_aligned_without_trailing_spaces(self) -> None:
+        lines = self.text_lines(self.comparisons)
+
+        column_starts = {
+            tuple(match.start() for match in re.finditer(r"\S+", line))
+            for line in lines
+        }
+        self.assertEqual(len(column_starts), 1, lines)
+        for line in lines:
+            self.assertFalse(line.endswith(" "), repr(line))
+
+    def test_text_shows_exact_decimal_strings(self) -> None:
+        for text, shown in DECIMAL_DISPLAYS:
+            with self.subTest(value=text):
+                report = format_text_report([make_comparison("score", text, text)])
+                lines = report.split("\n")
+                self.assert_row(lines[1], "score", shown, shown, "lower", "PASS")
+                self.assertLess(len(report), 500, "exponents must not be expanded")
+
+    def test_text_keeps_printable_names_readable(self) -> None:
+        for name in ("débit", "延迟", "naïve café", "latency, p95", "requests  per second"):
+            with self.subTest(name=name):
+                lines = self.text_lines([make_comparison(name, "1", "1")])
+                self.assertTrue(lines[1].startswith(name + " "))
+                self.assert_row(lines[1], name, "1", "1", "lower", "PASS")
+
+    def test_text_escapes_control_characters_in_names(self) -> None:
+        comparisons = [
+            make_comparison(name, "1", "2", regressed=True) for name in CONTROL_NAMES
+        ]
+        report = format_text_report(comparisons)
+        lines = report.split("\n")
+
+        self.assertEqual(len(lines), len(CONTROL_NAMES) + 1)
+        self.assertEqual(report.splitlines(), lines)
+        for line in lines:
+            self.assertTrue(line.isprintable(), repr(line))
+        for name, line in zip(sorted(CONTROL_NAMES), lines[1:]):
+            with self.subTest(name=name):
+                self.assert_row(line, repr(name), "1", "2", "lower", "FAIL")
+
+    def test_display_names_are_readable_and_unambiguous(self) -> None:
+        self.assertEqual(_display_name("débit, p95"), "débit, p95")
+        self.assertEqual(_display_name("a\nb"), r"'a\nb'")
+        self.assertEqual(_display_name("a\\nb"), r"'a\\nb'")
+
+        names = [
+            "plain", "a\nb", "a\\nb", "'a\\nb'", "'a\nb'", "C:\\temp", "tab\t",
+            "tab\\t", '"quoted"', "'", "\\", " padded", "padded ", "", *CONTROL_NAMES,
+        ]
+        shown = [_display_name(name) for name in names]
+
+        self.assertEqual(len(set(shown)), len(names), "two names look identical")
+        for name, display in zip(names, shown):
+            with self.subTest(name=name):
+                self.assertTrue(display.isprintable())
+                if display == name:
+                    self.assertNotIn("\\", display)
+                    self.assertFalse(display.startswith(("'", '"')))
+                else:
+                    self.assertEqual(ast.literal_eval(display), name)
+
+    def test_text_long_fields_do_not_pad_other_rows(self) -> None:
+        long_name = "m" * 10_000
+        long_value = "1." + "7" * 5_000
+        lines = self.text_lines(
+            [make_comparison("short", "1", "2"), make_comparison(long_name, long_value, "1")]
+        )
+
+        self.assert_row(lines[1], long_name, long_value, "1", "lower", "PASS")
+        self.assertLess(len(lines[0]), 200)
+        self.assertLess(len(lines[2]), 200)
+
+    def test_text_empty_input_shows_headings_only(self) -> None:
+        lines = self.text_lines([])
+
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].split(), TEXT_HEADINGS)
+
+    def test_json_matches_approved_schema_in_sorted_order(self) -> None:
+        self.assertEqual(
+            self.json_report(self.comparisons),
+            {
+                "regressions": ["accuracy", "latency_ms"],
+                "metrics": [
+                    {
+                        "metric": "accuracy",
+                        "baseline": "0.90",
+                        "candidate": "0.80",
+                        "direction": "higher",
+                        "regressed": True,
+                    },
+                    {
+                        "metric": "latency_ms",
+                        "baseline": "100",
+                        "candidate": "106",
+                        "direction": "lower",
+                        "regressed": True,
+                    },
+                    {
+                        "metric": "throughput",
+                        "baseline": "200",
+                        "candidate": "190",
+                        "direction": "higher",
+                        "regressed": False,
+                    },
+                ],
+            },
+        )
+
+    def test_json_field_names_and_types(self) -> None:
+        report = self.json_report(self.comparisons)
+
+        self.assertEqual(list(report), ["regressions", "metrics"])
+        for name in report["regressions"]:
+            self.assertIs(type(name), str)
+        for entry in report["metrics"]:
+            self.assertEqual(
+                list(entry), ["metric", "baseline", "candidate", "direction", "regressed"]
+            )
+            for key in ("metric", "baseline", "candidate", "direction"):
+                self.assertIs(type(entry[key]), str)
+            self.assertIs(type(entry["regressed"]), bool)
+
+    def test_json_without_regressions(self) -> None:
+        comparisons = [
+            make_comparison("b", "1", "1", "higher"),
+            make_comparison("a", "2", "1", "lower"),
+        ]
+        report = self.json_report(comparisons)
+
+        self.assertEqual(report["regressions"], [])
+        self.assertEqual([entry["metric"] for entry in report["metrics"]], ["a", "b"])
+        self.assertEqual([entry["regressed"] for entry in report["metrics"]], [False, False])
+
+    def test_json_empty_input(self) -> None:
+        self.assertEqual(self.json_report([]), {"regressions": [], "metrics": []})
+
+    def test_json_values_are_exact_round_tripping_decimal_strings(self) -> None:
+        for text, shown in DECIMAL_DISPLAYS:
+            with self.subTest(value=text):
+                output = format_json_report([make_comparison("score", "1", text)])
+                entry = self.json_report([make_comparison("score", "1", text)])["metrics"][0]
+                self.assertEqual(entry["candidate"], shown)
+                self.assertEqual(
+                    Decimal(entry["candidate"]).as_tuple(), Decimal(text).as_tuple()
+                )
+                self.assertLess(len(output), 500, "exponents must not be expanded")
+
+    def test_json_preserves_original_names_as_ascii_escapes(self) -> None:
+        names = [
+            "débit", "延迟", "latency, p95", "a\\nb", '"quoted"', "C:\\temp", *CONTROL_NAMES
+        ]
+        comparisons = [
+            make_comparison(name, "1", "2", regressed=index % 2 == 0)
+            for index, name in enumerate(names)
+        ]
+        output = format_json_report(comparisons)
+        report = self.json_report(comparisons)
+
+        self.assertEqual([entry["metric"] for entry in report["metrics"]], sorted(names))
+        self.assertEqual(report["regressions"], sorted(names[::2]))
+        for character in "\r\t\x1b\x00\x85\u2028\u202e":
+            self.assertNotIn(character, output)
+        self.assertIn(json.dumps("line\nbreak"), output)
+
+    def test_formatters_are_deterministic_and_preserve_inputs(self) -> None:
+        for formatter in (format_text_report, format_json_report):
+            with self.subTest(formatter=formatter.__name__):
+                comparisons = list(self.comparisons)
+                originals = list(comparisons)
+                measurements = [(item.baseline, item.candidate) for item in comparisons]
+
+                first = formatter(comparisons)
+                self.assertEqual(formatter(comparisons), first)
+                self.assertEqual(formatter(list(reversed(comparisons))), first)
+                self.assertFalse(first.endswith("\n"))
+                self.assertFalse(formatter([]).endswith("\n"))
+
+                self.assertEqual(len(comparisons), len(originals))
+                for item, original, (before, after) in zip(
+                    comparisons, originals, measurements
+                ):
+                    self.assertIs(item, original)
+                    self.assertIs(item.baseline, before)
+                    self.assertIs(item.candidate, after)
+
+    def test_formatters_report_stored_verdicts_without_recalculating(self) -> None:
+        contradictory = [
+            make_comparison("worse", "1", "100", "lower", regressed=False),
+            make_comparison("improved", "100", "1", "lower", regressed=True),
+        ]
+        with patch("benchgate._is_regression", side_effect=AssertionError("recalculated")):
+            lines = self.text_lines(contradictory)
+            report = self.json_report(contradictory)
+
+        self.assert_row(lines[1], "improved", "100", "1", "lower", "FAIL")
+        self.assert_row(lines[2], "worse", "1", "100", "lower", "PASS")
+        self.assertEqual(report["regressions"], ["improved"])
+        self.assertEqual([entry["regressed"] for entry in report["metrics"]], [True, False])
+
+    def test_formatters_write_nothing_and_open_no_files(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        no_files = AssertionError("formatters must not open files")
+        with (
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+            patch("builtins.open", side_effect=no_files),
+            patch("io.open", side_effect=no_files),
+        ):
+            for formatter in (format_text_report, format_json_report):
+                formatter(self.comparisons)
+                formatter([])
+
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_formatters_ignore_and_preserve_caller_decimal_context(self) -> None:
+        comparisons = [
+            make_comparison("huge", "1e+1000000", "1.5e+1000000", regressed=True),
+            make_comparison("precise", DECIMAL_DISPLAYS[3][0], "0.90"),
+        ]
+        expected = {
+            formatter: formatter(comparisons)
+            for formatter in (format_text_report, format_json_report)
+        }
+        self.assertIn("1E+1000000", expected[format_text_report])
+
+        with localcontext(
+            prec=1, rounding=ROUND_DOWN, Emin=-1, Emax=1, capitals=0, clamp=1
+        ) as ctx:
+            ctx.traps[Inexact] = True
+            ctx.traps[Rounded] = True
+            ctx.clear_flags()
+            original = repr(ctx)
+            for formatter, output in expected.items():
+                with self.subTest(formatter=formatter.__name__):
+                    self.assertEqual(formatter(comparisons), output)
+            self.assertIs(getcontext(), ctx)
+            self.assertEqual(repr(ctx), original)

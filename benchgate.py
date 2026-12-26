@@ -1,6 +1,7 @@
-"""Load benchmark measurements from CSV files."""
+"""Load benchmark CSV files, compare their measurements and format reports."""
 
 import csv
+import json
 from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import MAX_EMAX, MIN_EMIN, Decimal, InvalidOperation, localcontext
@@ -182,3 +183,78 @@ def compare_measurements(
         after = candidate[name]
         results.append(Comparison(name, before, after, _is_regression(before, after)))
     return results
+
+
+_TEXT_HEADINGS = ("Metric", "Baseline", "Candidate", "Direction", "Result")
+# A column pads to at most this width, so one long field cannot widen every row.
+_MAX_PADDED_WIDTH = 40
+_COLUMN_GAP = "  "
+
+
+def _sorted_by_metric(comparisons: list[Comparison]) -> list[Comparison]:
+    """Return a new list ordered by original metric name."""
+    return sorted(comparisons, key=lambda comparison: comparison.metric)
+
+
+def _decimal_text(value: Decimal) -> str:
+    """Return a Decimal's exact text with an uppercase exponent in any context."""
+    with localcontext(capitals=1):
+        return str(value)
+
+
+def _display_name(name: str) -> str:
+    """Show a plain printable name as is, and any other name as a quoted repr()."""
+    is_plain = (
+        bool(name)
+        and name.isprintable()
+        and name == name.strip()
+        and "\\" not in name
+        and not name.startswith(("'", '"'))
+    )
+    return name if is_plain else repr(name)
+
+
+def _text_cells(comparison: Comparison) -> tuple[str, ...]:
+    """Return one text-report row, using the stored regression decision."""
+    return (
+        _display_name(comparison.metric),
+        _decimal_text(comparison.baseline.value),
+        _decimal_text(comparison.candidate.value),
+        comparison.baseline.direction,
+        "FAIL" if comparison.regressed else "PASS",
+    )
+
+
+def format_text_report(comparisons: list[Comparison]) -> str:
+    """Render aligned rows of metric, both values, direction and PASS or FAIL."""
+    rows = [_TEXT_HEADINGS, *map(_text_cells, _sorted_by_metric(comparisons))]
+    widths = [
+        min(max(len(row[column]) for row in rows), _MAX_PADDED_WIDTH)
+        for column in range(len(_TEXT_HEADINGS) - 1)
+    ]
+    lines = []
+    for row in rows:
+        padded = [cell.ljust(width) for cell, width in zip(row, widths)]
+        lines.append(_COLUMN_GAP.join([*padded, row[-1]]))
+    return "\n".join(lines)
+
+
+def format_json_report(comparisons: list[Comparison]) -> str:
+    """Serialize every comparison and the sorted failing names as one JSON object."""
+    ordered = _sorted_by_metric(comparisons)
+    report = {
+        "regressions": [
+            comparison.metric for comparison in ordered if comparison.regressed
+        ],
+        "metrics": [
+            {
+                "metric": comparison.metric,
+                "baseline": _decimal_text(comparison.baseline.value),
+                "candidate": _decimal_text(comparison.candidate.value),
+                "direction": comparison.baseline.direction,
+                "regressed": comparison.regressed,
+            }
+            for comparison in ordered
+        ],
+    }
+    return json.dumps(report, ensure_ascii=True, allow_nan=False, indent=2)
