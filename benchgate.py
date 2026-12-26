@@ -99,3 +99,39 @@ def load_measurements(path: Path) -> dict[str, Measurement]:
     if not measurements:
         raise InputError(f"{path}: no measurements after header on line {header_line}")
     return measurements
+
+
+def _validate_compatibility(
+    baseline: dict[str, Measurement], candidate: dict[str, Measurement]
+) -> None:
+    """Require identical metric names and matching directions in both datasets."""
+    baseline_names = baseline.keys()
+    candidate_names = candidate.keys()
+    if baseline_names != candidate_names:
+        missing = sorted(baseline_names - candidate_names)
+        unexpected = sorted(candidate_names - baseline_names)
+        problems = []
+        if missing:
+            problems.append(f"missing from candidate: {missing}")
+        if unexpected:
+            problems.append(f"unexpected in candidate: {unexpected}")
+        raise InputError("\n".join(problems))
+
+    mismatches = [
+        name
+        for name, measurement in baseline.items()
+        if measurement.direction != candidate[name].direction
+    ]
+    if not mismatches:
+        return
+
+    details = []
+    for name in sorted(mismatches):
+        before = baseline[name]
+        after = candidate[name]
+        details.append(
+            f"direction mismatch for {name!r}: baseline {before.direction} "
+            f"(line {before.row_number}), candidate {after.direction} "
+            f"(line {after.row_number})"
+        )
+    raise InputError("\n".join(details))

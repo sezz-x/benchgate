@@ -4,7 +4,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from benchgate import InputError, Measurement, load_measurements
+from benchgate import InputError, Measurement, _validate_compatibility, load_measurements
 
 
 class LoadMeasurementsTests(unittest.TestCase):
@@ -260,3 +260,142 @@ class LoadMeasurementsTests(unittest.TestCase):
             with self.subTest(direction=direction):
                 self.write_rows(f"score,1,{direction}")
                 self.assert_input_error("line 2", "score", "direction", "higher", "lower")
+
+
+class CompatibilityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.baseline = {
+            "rate": Measurement(Decimal("100"), "higher", 2),
+            "latency": Measurement(Decimal("10"), "lower", 3),
+            "cost": Measurement(Decimal("2"), "lower", 4),
+        }
+
+    def incompatibility(
+        self, baseline: dict[str, Measurement], candidate: dict[str, Measurement]
+    ) -> str:
+        with self.assertRaises(InputError) as caught:
+            _validate_compatibility(baseline, candidate)
+        return str(caught.exception)
+
+    def test_identical_and_reordered_datasets(self) -> None:
+        self.assertIsNone(_validate_compatibility(self.baseline, self.baseline))
+        reordered = dict(reversed(self.baseline.items()))
+        self.assertIsNone(_validate_compatibility(self.baseline, reordered))
+
+    def test_single_metric_with_extreme_value_change(self) -> None:
+        baseline = {"rate": Measurement(Decimal("1e+1000000"), "higher", 2)}
+        candidate = {"rate": Measurement(Decimal("1e-1000000"), "higher", 9)}
+        self.assertIsNone(_validate_compatibility(baseline, candidate))
+        self.assertIsNone(_validate_compatibility(candidate, baseline))
+
+    def test_names_preserve_case_spaces_commas_and_unicode(self) -> None:
+        baseline = {
+            "Rate": Measurement(Decimal("1"), "lower", 2),
+            "rate": Measurement(Decimal("2"), "higher", 3),
+            "débit, p95": Measurement(Decimal("3"), "higher", 4),
+        }
+        candidate = {
+            "débit, p95": Measurement(Decimal("1"), "higher", 2),
+            "rate": Measurement(Decimal("5"), "higher", 3),
+            "Rate": Measurement(Decimal("9"), "lower", 4),
+        }
+        self.assertIsNone(_validate_compatibility(baseline, candidate))
+
+    def test_one_or_more_missing_and_unexpected_names(self) -> None:
+        for removed in (("rate",), ("cost", "rate")):
+            with self.subTest(removed=removed):
+                subset = self.baseline.copy()
+                for name in removed:
+                    del subset[name]
+
+                missing = self.incompatibility(self.baseline, subset)
+                unexpected = self.incompatibility(subset, self.baseline)
+                self.assertIn("missing from candidate", missing)
+                self.assertNotIn("unexpected", missing)
+                self.assertIn("unexpected in candidate", unexpected)
+                self.assertNotIn("missing", unexpected)
+                for name in removed:
+                    self.assertIn(name, missing)
+                    self.assertIn(name, unexpected)
+                self.assertNotIn("latency", missing)
+                self.assertNotIn("latency", unexpected)
+
+    def test_equal_sizes_with_replaced_names_report_sorted_differences(self) -> None:
+        candidate = {
+            "writes": Measurement(Decimal("1"), "higher", 2),
+            "latency": self.baseline["latency"],
+            "accuracy": Measurement(Decimal("0.9"), "higher", 4),
+        }
+        message = self.incompatibility(self.baseline, candidate)
+        self.assertRegex(message, r"missing from candidate.*cost.*rate")
+        self.assertRegex(message, r"unexpected in candidate.*accuracy.*writes")
+        self.assertNotIn("latency", message)
+        self.assertEqual(
+            message,
+            self.incompatibility(
+                dict(reversed(self.baseline.items())), dict(reversed(candidate.items()))
+            ),
+        )
+
+    def test_disjoint_and_case_only_name_changes(self) -> None:
+        baseline = {"rate": self.baseline["rate"]}
+        for name in ("throughput", "Rate"):
+            with self.subTest(name=name):
+                candidate = {name: self.baseline["rate"]}
+                message = self.incompatibility(baseline, candidate)
+                self.assertRegex(message, r"missing from candidate.*rate")
+                self.assertRegex(message, f"unexpected in candidate.*{name}")
+
+    def test_name_errors_take_precedence_over_direction_errors(self) -> None:
+        candidate = {
+            "rate": Measurement(Decimal("1"), "lower", 2),
+            "memory": Measurement(Decimal("2"), "lower", 3),
+        }
+        message = self.incompatibility(self.baseline, candidate)
+        self.assertRegex(message, r"missing from candidate.*cost.*latency")
+        self.assertRegex(message, r"unexpected in candidate.*memory")
+        self.assertNotIn("direction", message)
+
+    def test_later_direction_mismatch_after_large_value_change(self) -> None:
+        candidate = self.baseline.copy()
+        candidate["rate"] = Measurement(Decimal("1"), "higher", 2)
+        candidate["cost"] = Measurement(Decimal("2"), "higher", 8)
+        message = self.incompatibility(self.baseline, candidate)
+        self.assertIn("direction", message)
+        self.assertIn("cost", message)
+        self.assertIn("baseline lower (line 4)", message)
+        self.assertIn("candidate higher (line 8)", message)
+        self.assertNotIn("rate", message)
+
+    def test_multiple_direction_mismatches_are_sorted_by_name(self) -> None:
+        candidate = {
+            "rate": Measurement(Decimal("100"), "lower", 7),
+            "latency": Measurement(Decimal("10"), "higher", 9),
+            "cost": self.baseline["cost"],
+        }
+        message = self.incompatibility(self.baseline, candidate)
+        self.assertRegex(message, r"latency.*baseline lower \(line 3\).*candidate higher \(line 9\)")
+        self.assertRegex(message, r"rate.*baseline higher \(line 2\).*candidate lower \(line 7\)")
+        self.assertLess(message.index("latency"), message.index("rate"))
+        self.assertNotIn("cost", message)
+        self.assertEqual(
+            message, self.incompatibility(dict(reversed(self.baseline.items())), candidate)
+        )
+
+    def test_repeated_calls_preserve_order_and_object_identity(self) -> None:
+        candidate = dict(reversed(self.baseline.items()))
+        incompatible = candidate.copy()
+        incompatible["cost"] = Measurement(Decimal("10"), "higher", 6)
+        datasets = (self.baseline, candidate, incompatible)
+        originals = [dataset.copy() for dataset in datasets]
+
+        errors = []
+        for _ in range(2):
+            self.assertIsNone(_validate_compatibility(self.baseline, candidate))
+            errors.append(self.incompatibility(self.baseline, incompatible))
+
+        self.assertEqual(errors[0], errors[1])
+        for dataset, original in zip(datasets, originals):
+            self.assertEqual(list(dataset), list(original))
+            for name, measurement in original.items():
+                self.assertIs(dataset[name], measurement)
