@@ -1,6 +1,6 @@
 import csv
 import unittest
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -168,3 +168,95 @@ class LoadMeasurementsTests(unittest.TestCase):
     def test_propagates_missing_file_error(self) -> None:
         with self.assertRaises(FileNotFoundError):
             load_measurements(self.path)
+
+    def write_rows(self, rows: str) -> None:
+        self.path.write_text(
+            "metric,value,direction\n" + rows, encoding="utf-8", newline=""
+        )
+
+    def test_field_trimming_preserves_internal_content(self) -> None:
+        self.write_rows(
+            " \trequests  per\tsecond\t , \t10\t , \thigher\t \n"
+            '" \tread,  p95\n  time \t", 2.50 , lower \n'
+        )
+
+        self.assertEqual(
+            load_measurements(self.path),
+            {
+                "requests  per\tsecond": Measurement(Decimal("10"), "higher", 2),
+                "read,  p95\n  time": Measurement(Decimal("2.50"), "lower", 3),
+            },
+        )
+
+    def test_metric_names_are_case_sensitive(self) -> None:
+        self.write_rows("Rate,1,higher\nrate,2,lower\n")
+
+        self.assertEqual(
+            load_measurements(self.path),
+            {
+                "Rate": Measurement(Decimal("1"), "higher", 2),
+                "rate": Measurement(Decimal("2"), "lower", 3),
+            },
+        )
+
+    def test_metric_name_cannot_be_blank(self) -> None:
+        for row in (",1,higher", " \t ,1,lower", ",,"):
+            with self.subTest(row=row):
+                self.write_rows(row)
+                self.assert_input_error("line 2", "blank", "metric name")
+
+    def test_metric_duplicates_report_both_lines(self) -> None:
+        for rows, duplicate_line in (
+            ("rate,1,higher\nrate,1,higher", 3),
+            (" rate ,1,higher\n\trate\t,2,higher", 3),
+            ("rate,1,higher\nrate,1,lower", 3),
+            ('rate,1,higher\n"read\ntime",2,lower\n\nrate,7,higher', 6),
+            ("rate,1,higher\nrate,oops,unknown", 3),
+        ):
+            with self.subTest(rows=rows):
+                self.write_rows(rows)
+                self.assert_input_error(
+                    "duplicate", "rate", "line 2", f"line {duplicate_line}"
+                )
+
+    def test_value_conversion_reports_source_and_preserves_cause(self) -> None:
+        for text in ("", " \t ", "oops", "1 2", "1e+"):
+            with self.subTest(text=text):
+                self.write_rows(f'"read\ntime",2,lower\n\n score ,{text},unknown')
+                error = self.assert_input_error("line 5", "score", "decimal", "value")
+                self.assertIsInstance(error.__cause__, InvalidOperation)
+
+    def test_value_must_be_finite(self) -> None:
+        for text in ("NaN", "sNaN", "Infinity", "-Infinity"):
+            with self.subTest(text=text):
+                self.write_rows(f"score,{text},higher")
+                self.assert_input_error("line 2", "score", "value", "finite")
+
+    def test_value_must_be_positive(self) -> None:
+        for text in ("0", "-0", "-0.000", "-3", "-0.01"):
+            with self.subTest(text=text):
+                self.write_rows(f"cost,{text},lower")
+                self.assert_input_error("line 2", "cost", "value", "positive")
+
+    def test_value_preserves_precision_and_exponent_after_trimming(self) -> None:
+        for text in (
+            "42",
+            "12.3000",
+            "1e-10",
+            "1e-1000000",
+            "1e+1000000",
+            "0.123456789012345678901234567890123450",
+        ):
+            with self.subTest(text=text):
+                self.write_rows(f"score, \t{text}\t ,higher")
+                value = load_measurements(self.path)["score"].value
+                self.assertIsInstance(value, Decimal)
+                self.assertEqual(value.as_tuple(), Decimal(text).as_tuple())
+
+    def test_direction_requires_exact_lowercase_spelling(self) -> None:
+        for direction in (
+            "", " \t ", "HIGHER", "LOWER", "Higher", "Lower", "unknown", "higher!"
+        ):
+            with self.subTest(direction=direction):
+                self.write_rows(f"score,1,{direction}")
+                self.assert_input_error("line 2", "score", "direction", "higher", "lower")

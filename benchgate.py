@@ -3,7 +3,7 @@
 import csv
 from collections.abc import Iterator
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TextIO
 
@@ -38,8 +38,22 @@ def _read_records(csv_file: TextIO) -> Iterator[tuple[int, list[str]]]:
         raise InputError(f"{csv_file.name}: invalid UTF-8: {error.reason}") from error
 
 
+def _parse_value(text: str, source: str) -> Decimal:
+    """Parse a finite, strictly positive decimal without rounding."""
+    try:
+        value = Decimal(text)
+    except InvalidOperation as error:
+        raise InputError(f"{source}: invalid decimal value {text!r}") from error
+
+    if not value.is_finite():
+        raise InputError(f"{source}: value must be finite")
+    if value <= 0:
+        raise InputError(f"{source}: value must be positive")
+    return value
+
+
 def load_measurements(path: Path) -> dict[str, Measurement]:
-    """Check the CSV structure and index measurements by metric name."""
+    """Validate a benchmark CSV and index its measurements by metric name."""
     measurements: dict[str, Measurement] = {}
     with path.open(encoding="utf-8-sig", newline="") as csv_file:
         records = _read_records(csv_file)
@@ -54,13 +68,30 @@ def load_measurements(path: Path) -> dict[str, Measurement]:
             )
 
         for row_number, fields in records:
+            location = f"{path}: line {row_number}"
             if len(fields) != 3:
                 raise InputError(
-                    f"{path}: line {row_number}: expected 3 fields, found {len(fields)}"
+                    f"{location}: expected 3 fields, found {len(fields)}"
                 )
-            metric, value, direction = fields
+
+            metric, text, direction = (field.strip() for field in fields)
+            if not metric:
+                raise InputError(f"{location}: blank metric name")
+            if metric in measurements:
+                first_line = measurements[metric].row_number
+                raise InputError(
+                    f"{location}: duplicate metric {metric!r}, first seen on line {first_line}"
+                )
+
+            source = f"{location}: metric {metric!r}"
+            value = _parse_value(text, source)
+            if direction not in ("higher", "lower"):
+                raise InputError(
+                    f"{source}: invalid direction {direction!r}, expected 'higher' or 'lower'"
+                )
+
             measurements[metric] = Measurement(
-                value=Decimal(value),
+                value=value,
                 direction=direction,
                 row_number=row_number,
             )
