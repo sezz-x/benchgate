@@ -1,7 +1,9 @@
 """Load benchmark CSV files, compare their measurements and format reports."""
 
+import argparse
 import csv
 import json
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import MAX_EMAX, MIN_EMIN, Decimal, InvalidOperation, localcontext
@@ -258,3 +260,70 @@ def format_json_report(comparisons: list[Comparison]) -> str:
         ],
     }
     return json.dumps(report, ensure_ascii=True, allow_nan=False, indent=2)
+
+
+EXIT_NO_REGRESSION = 0
+EXIT_REGRESSION = 1
+EXIT_INVALID_INPUT = 2
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    """Describe the command-line arguments."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Compare two benchmark CSV files and report each metric that is "
+            "more than 5% worse in the candidate."
+        ),
+        epilog="Exit status: 0 no regression, 1 regression, 2 invalid input or usage.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("baseline", type=Path, help="CSV file with reference measurements")
+    parser.add_argument("candidate", type=Path, help="CSV file with measurements to check")
+    parser.add_argument(
+        "--json", action="store_true", help="print a JSON object instead of a table"
+    )
+    return parser
+
+
+def _load_input(path: Path) -> dict[str, Measurement]:
+    """Load one command-line input, reporting file-system failures as input errors."""
+    try:
+        return load_measurements(path)
+    except OSError as error:
+        # Before Python 3.14, is_dir() can raise too; keep the original error then.
+        try:
+            is_directory = path.is_dir()
+        except OSError:
+            is_directory = False
+        reason = "is a directory" if is_directory else (error.strerror or str(error))
+        raise InputError(f"{path}: cannot read input: {reason}") from error
+
+
+def _write_text(stream: TextIO, text: str) -> None:
+    """Write text, escaping characters that the stream's encoding cannot represent."""
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        text = text.encode(encoding, errors="backslashreplace").decode(encoding)
+    stream.write(text)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the command line and return its exit status."""
+    arguments = _build_parser().parse_args(argv)
+    try:
+        comparisons = compare_measurements(
+            _load_input(arguments.baseline), _load_input(arguments.candidate)
+        )
+    except InputError as error:
+        _write_text(sys.stderr, f"benchgate: error: {error}\n")
+        return EXIT_INVALID_INPUT
+
+    formatter = format_json_report if arguments.json else format_text_report
+    _write_text(sys.stdout, formatter(comparisons) + "\n")
+    if any(comparison.regressed for comparison in comparisons):
+        return EXIT_REGRESSION
+    return EXIT_NO_REGRESSION
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

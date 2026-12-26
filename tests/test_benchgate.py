@@ -2,7 +2,10 @@ import ast
 import csv
 import io
 import json
+import os
 import re
+import subprocess
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError
@@ -21,6 +24,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import PropertyMock, patch
 
+import benchgate
 from benchgate import (
     Comparison,
     InputError,
@@ -892,3 +896,394 @@ class ReportTests(unittest.TestCase):
                     self.assertEqual(formatter(comparisons), output)
             self.assertIs(getcontext(), ctx)
             self.assertEqual(repr(ctx), original)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = ROOT / "benchgate.py"
+EXAMPLES = ROOT / "examples"
+
+UNICODE_ROWS = (
+    "延迟_ms,100,lower\ndébit,10,higher\n",
+    "延迟_ms,106,lower\ndébit,10,higher\n",
+)
+# How the names above look after backslashreplace on a cp1252 stream.
+ESCAPED_LATENCY = "\\u5ef6\\u8fdf_ms"
+ESCAPED_MISSING = "\\u7f3a\\u5931.csv"
+
+
+class WriteOnlyStream:
+    """A minimal text stream with no encoding, buffer or reconfigure()."""
+
+    def __init__(self) -> None:
+        self.parts: list[str] = []
+
+    def write(self, text: str) -> int:
+        self.parts.append(text)
+        return len(text)
+
+
+class CommandLineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = TemporaryDirectory(prefix="sample data ")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def write_csv(self, name: str, rows: str) -> Path:
+        path = self.folder / name
+        path.write_text("metric,value,direction\n" + rows, encoding="utf-8")
+        return path
+
+    def pair(self, before: str, after: str) -> tuple[Path, Path]:
+        return self.write_csv("baseline.csv", before), self.write_csv("candidate.csv", after)
+
+    def run_main(self, *args: object) -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                code = benchgate.main([str(arg) for arg in args])
+            except SystemExit as exit_request:
+                code = exit_request.code
+        self.assertNotIn("Traceback", stderr.getvalue())
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def assert_valid(self, expected_code: int, *args: object) -> str:
+        code, out, err = self.run_main(*args)
+        self.assertEqual(code, expected_code, err)
+        self.assertEqual(err, "", "valid comparisons write nothing to stderr")
+        self.assertTrue(out.endswith("\n"), repr(out))
+        self.assertFalse(out.endswith("\n\n"), repr(out))
+        return out
+
+    def assert_invalid(self, *args: object, details: tuple[str, ...] = ()) -> str:
+        code, out, err = self.run_main(*args)
+        self.assertEqual(code, 2, err)
+        self.assertEqual(out, "", "no partial report for invalid input")
+        self.assertTrue(err.strip(), "explain the problem on stderr")
+        for detail in details:
+            self.assertIn(detail, err)
+        return err
+
+    def assert_row(self, line: str, *cells: str) -> None:
+        pattern = r"\s+".join(re.escape(cell) for cell in cells)
+        self.assertRegex(line, f"^{pattern}$")
+
+    def run_process(
+        self, *args: object, encoding: str = "utf-8"
+    ) -> subprocess.CompletedProcess[str]:
+        result = subprocess.run(
+            [sys.executable, str(APP), *map(str, args)],
+            cwd=ROOT,
+            env={**os.environ, "PYTHONIOENCODING": encoding},
+            capture_output=True,
+            encoding=encoding,
+            timeout=30,
+            check=False,
+        )
+        self.assertNotIn("Traceback", result.stderr)
+        return result
+
+    def test_text_report_for_example_regression_exits_1(self) -> None:
+        baseline, candidate = EXAMPLES / "baseline.csv", EXAMPLES / "candidate.csv"
+        out = self.assert_valid(1, baseline, candidate)
+
+        lines = out[:-1].split("\n")
+        self.assertEqual(lines[0].split(), TEXT_HEADINGS)
+        self.assert_row(lines[1], "accuracy", "0.90", "0.92", "higher", "PASS")
+        self.assert_row(lines[2], "latency_ms", "100", "106", "lower", "FAIL")
+        self.assert_row(lines[3], "throughput", "200", "190", "higher", "PASS")
+        self.assertEqual(len(lines), 4)
+        expected = compare_measurements(
+            load_measurements(baseline), load_measurements(candidate)
+        )
+        self.assertEqual(out, format_text_report(expected) + "\n")
+
+    def test_json_report_for_example_regression_preserves_schema(self) -> None:
+        baseline, candidate = EXAMPLES / "baseline.csv", EXAMPLES / "candidate.csv"
+        for args in ((baseline, candidate, "--json"), ("--json", baseline, candidate)):
+            with self.subTest(args=args):
+                out = self.assert_valid(1, *args)
+                self.assertEqual(
+                    json.loads(out),
+                    {
+                        "regressions": ["latency_ms"],
+                        "metrics": [
+                            {
+                                "metric": "accuracy",
+                                "baseline": "0.90",
+                                "candidate": "0.92",
+                                "direction": "higher",
+                                "regressed": False,
+                            },
+                            {
+                                "metric": "latency_ms",
+                                "baseline": "100",
+                                "candidate": "106",
+                                "direction": "lower",
+                                "regressed": True,
+                            },
+                            {
+                                "metric": "throughput",
+                                "baseline": "200",
+                                "candidate": "190",
+                                "direction": "higher",
+                                "regressed": False,
+                            },
+                        ],
+                    },
+                )
+                self.assertTrue(out.startswith("{"))
+                self.assertTrue(out.endswith("}\n"))
+
+    def test_boundary_example_exits_0_in_both_modes(self) -> None:
+        baseline, boundary = EXAMPLES / "baseline.csv", EXAMPLES / "boundary.csv"
+
+        text = self.assert_valid(0, baseline, boundary)
+        self.assertNotIn("FAIL", text)
+        self.assertEqual(text.count("PASS"), 3)
+        report = json.loads(self.assert_valid(0, baseline, boundary, "--json"))
+        self.assertEqual(report["regressions"], [])
+        self.assertEqual(len(report["metrics"]), 3)
+
+    def test_exactly_five_percent_worse_passes(self) -> None:
+        paths = self.pair("cost,0.1,lower\nfps,20,higher\n", "cost,0.105,lower\nfps,19,higher\n")
+
+        self.assertEqual(json.loads(self.assert_valid(0, *paths, "--json"))["regressions"], [])
+
+    def test_multiple_regressions_are_not_cancelled_by_improvements(self) -> None:
+        paths = self.pair(
+            "z,100,higher\na,100,lower\nm,10,lower\n",
+            "m,1,lower\nz,94.9999,higher\na,105.0001,lower\n",
+        )
+
+        report = json.loads(self.assert_valid(1, *paths, "--json"))
+        self.assertEqual(report["regressions"], ["a", "z"])
+        self.assertEqual(self.assert_valid(1, *paths).count("FAIL"), 2)
+
+    def test_malformed_baseline_and_candidate_name_the_file_and_line(self) -> None:
+        valid = "x,1,lower\ny,2,lower\n"
+        baseline = self.folder / "baseline.csv"
+        baseline.write_text("metric,value\nx,1\n", encoding="utf-8")
+        candidate = self.write_csv("candidate.csv", valid)
+        self.assert_invalid(baseline, candidate, details=("baseline.csv", "line 1", "header"))
+
+        baseline = self.write_csv("baseline.csv", valid)
+        candidate = self.write_csv("candidate.csv", "x,1,lower\ny,2\n")
+        self.assert_invalid(baseline, candidate, details=("candidate.csv", "line 3", "3 fields"))
+
+    def test_missing_files(self) -> None:
+        existing = self.write_csv("present.csv", "x,1,lower\n")
+        missing = self.folder / "missing 缺失.csv"
+        for args in ((missing, existing), (existing, missing)):
+            with self.subTest(args=args):
+                self.assert_invalid(*args, details=(str(missing),))
+
+    def test_unreadable_file(self) -> None:
+        paths = self.pair("x,1,lower\n", "x,1,lower\n")
+        denied = PermissionError(13, "Permission denied")
+        with patch.object(Path, "open", side_effect=denied):
+            self.assert_invalid(*paths, details=("baseline.csv", "Permission denied"))
+
+    def test_directory_supplied_as_input(self) -> None:
+        existing = self.write_csv("present.csv", "x,1,lower\n")
+        for args in ((self.folder, existing), (existing, self.folder)):
+            with self.subTest(args=args):
+                err = self.assert_invalid(*args, details=(str(self.folder),))
+                self.assertIn("directory", err.lower())
+
+    def test_failed_directory_check_keeps_original_read_error(self) -> None:
+        # Python 3.12 and 3.13 let Path.is_dir() raise some OSErrors, such as EACCES.
+        paths = self.pair("x,1,lower\n", "x,99,lower\n")
+        denied = PermissionError(13, "Read denied")
+        unstatable = OSError("Cannot stat path")
+        for mode in ((), ("--json",)):
+            with self.subTest(mode=mode):
+                with (
+                    patch.object(Path, "open", side_effect=denied),
+                    patch.object(Path, "is_dir", side_effect=unstatable),
+                ):
+                    err = self.assert_invalid(
+                        *paths, *mode, details=(str(paths[0]), "Read denied")
+                    )
+                self.assertNotIn("Cannot stat path", err)
+
+    def test_invalid_utf8(self) -> None:
+        baseline = self.write_csv("baseline.csv", "x,1,lower\n")
+        candidate = self.folder / "candidate.csv"
+        candidate.write_bytes(b"metric,value,direction\nx,1,lower\n\xff,2,lower\n")
+
+        self.assert_invalid(baseline, candidate, details=("candidate.csv", "UTF-8"))
+
+    def test_incompatible_names_and_direction_mismatches(self) -> None:
+        for after, detail in (
+            ("x,1,lower\nz,1,lower\n", "missing from candidate"),
+            ("x,1,lower\nz,1,lower\n", "unexpected in candidate"),
+            ("x,1,lower\ny,1,higher\n", "direction mismatch"),
+        ):
+            with self.subTest(detail=detail):
+                paths = self.pair("x,1,lower\ny,1,lower\n", after)
+                self.assert_invalid(*paths, details=(detail,))
+
+    def test_invalid_input_takes_precedence_over_regression(self) -> None:
+        for after in (
+            "x,99,lower\ny,oops,lower\n",
+            "x,99,lower\n",
+            "x,99,lower\ny,1,higher\n",
+            "x,99,lower\ny,1,lower\nz,1,lower\n",
+            "x,99,lower\ny,1,lower\nx,99,lower\n",
+        ):
+            for mode in ((), ("--json",)):
+                with self.subTest(rows=after, mode=mode):
+                    paths = self.pair("x,1,lower\ny,1,lower\n", after)
+                    self.assert_invalid(*paths, *mode)
+
+    def test_usage_errors_exit_2_without_report(self) -> None:
+        baseline, candidate = self.pair("x,1,lower\n", "x,1,lower\n")
+        for args in (
+            (),
+            (baseline,),
+            ("--json",),
+            (baseline, candidate, candidate),
+            (baseline, candidate, "--xml"),
+            (baseline, candidate, "--js"),
+        ):
+            with self.subTest(args=args):
+                self.assert_invalid(*args, details=("usage",))
+
+    def test_help_exits_successfully(self) -> None:
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag):
+                code, out, err = self.run_main(flag)
+                self.assertEqual(code, 0)
+                self.assertEqual(err, "")
+                for detail in ("usage", "--json", "baseline", "candidate"):
+                    self.assertIn(detail, out.lower())
+
+    def test_unicode_names_and_paths_with_captured_streams(self) -> None:
+        folder = self.folder / "données 延迟"
+        folder.mkdir()
+        baseline, candidate = (folder / "基线 a.csv", folder / "候选 b.csv")
+        for path, rows in zip((baseline, candidate), UNICODE_ROWS):
+            path.write_text("metric,value,direction\n" + rows, encoding="utf-8")
+
+        text = self.assert_valid(1, baseline, candidate)
+        self.assertIn("延迟_ms", text)
+        self.assertIn("débit", text)
+        out = self.assert_valid(1, baseline, candidate, "--json")
+        self.assertTrue(out.isascii())
+        self.assertEqual(json.loads(out)["regressions"], ["延迟_ms"])
+
+    def test_restricted_encoding_escapes_unsupported_characters(self) -> None:
+        paths = self.pair(*UNICODE_ROWS)
+        for mode in ((), ("--json",)):
+            with self.subTest(mode=mode):
+                raw = io.BytesIO()
+                stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict", newline="")
+                with redirect_stdout(stream), redirect_stderr(io.StringIO()) as err:
+                    code = benchgate.main([*map(str, paths), *mode])
+                stream.flush()
+                out = raw.getvalue().decode("cp1252")
+
+                self.assertEqual(code, 1, err.getvalue())
+                self.assertEqual(stream.errors, "strict", "stream settings must not change")
+                if mode:
+                    self.assertEqual(json.loads(out)["regressions"], ["延迟_ms"])
+                else:
+                    self.assertIn(ESCAPED_LATENCY, out)
+                    self.assertIn("débit", out)
+
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict", newline="")
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(stream):
+            code = benchgate.main([str(self.folder / "缺失.csv"), str(paths[1])])
+        stream.flush()
+        self.assertEqual(code, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn(ESCAPED_MISSING, raw.getvalue().decode("cp1252"))
+
+    def test_streams_without_encoding_buffer_or_reconfigure(self) -> None:
+        paths = self.pair(*UNICODE_ROWS)
+        stdout, stderr = WriteOnlyStream(), WriteOnlyStream()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = benchgate.main([*map(str, paths)])
+
+        self.assertEqual(code, 1)
+        self.assertEqual(stderr.parts, [])
+        self.assertIn("延迟_ms", "".join(stdout.parts))
+
+    def test_programming_defects_are_not_reported_as_input_errors(self) -> None:
+        paths = self.pair("x,1,lower\n", "x,1,lower\n")
+        with patch("benchgate.compare_measurements", side_effect=RuntimeError("defect")):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(RuntimeError):
+                    benchgate.main([*map(str, paths)])
+
+    def test_repeated_calls_and_default_argv(self) -> None:
+        paths = self.pair("x,10,lower\n", "x,11,lower\n")
+        first = self.run_main(*paths)
+        self.assert_invalid(self.folder / "missing.csv", paths[1])
+        self.assertEqual(self.run_main(*paths), first)
+        self.assertEqual(first[0], 1)
+
+        argv = ["benchgate.py", *map(str, paths), "--json"]
+        stdout = io.StringIO()
+        with patch.object(sys, "argv", argv), redirect_stdout(stdout):
+            self.assertEqual(benchgate.main(), 1)
+        self.assertEqual(json.loads(stdout.getvalue())["regressions"], ["x"])
+
+    def test_process_exit_codes_for_examples_with_relative_paths(self) -> None:
+        for name, code, regressions in (("candidate", 1, ["latency_ms"]), ("boundary", 0, [])):
+            args = ("examples/baseline.csv", f"examples/{name}.csv")
+            with self.subTest(example=name):
+                text = self.run_process(*args)
+                self.assertEqual(text.returncode, code, text.stderr)
+                self.assertEqual(text.stderr, "")
+                self.assertEqual(text.stdout.count("FAIL"), len(regressions))
+                self.assertTrue(text.stdout.endswith("PASS\n") or text.stdout.endswith("FAIL\n"))
+
+                data = self.run_process(*args, "--json")
+                self.assertEqual(data.returncode, code, data.stderr)
+                self.assertEqual(data.stderr, "")
+                self.assertEqual(json.loads(data.stdout)["regressions"], regressions)
+
+    def test_process_errors_usage_and_help(self) -> None:
+        missing = self.folder / "no file.csv"
+        for args, code in (
+            ((missing, EXAMPLES / "candidate.csv"), 2),
+            ((), 2),
+            (("examples/baseline.csv", "examples/candidate.csv", "--unknown"), 2),
+        ):
+            with self.subTest(args=args):
+                result = self.run_process(*args)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertTrue(result.stderr.strip())
+
+        result = self.run_process("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--json", result.stdout)
+
+    def test_process_restricted_encoding_does_not_crash(self) -> None:
+        paths = self.pair(*UNICODE_ROWS)
+
+        text = self.run_process(*paths, encoding="cp1252")
+        self.assertEqual(text.returncode, 1, text.stderr)
+        self.assertIn(ESCAPED_LATENCY, text.stdout)
+        self.assertIn("débit", text.stdout)
+        data = self.run_process(*paths, "--json", encoding="cp1252")
+        self.assertEqual(data.returncode, 1, data.stderr)
+        self.assertEqual(json.loads(data.stdout)["regressions"], ["延迟_ms"])
+        missing = self.run_process(self.folder / "缺失.csv", paths[1], encoding="cp1252")
+        self.assertEqual(missing.returncode, 2)
+        self.assertEqual(missing.stdout, "")
+        self.assertIn(ESCAPED_MISSING, missing.stderr)
+
+    def test_import_has_no_command_line_side_effects(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-c", "import benchgate"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
