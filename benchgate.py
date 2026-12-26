@@ -3,7 +3,7 @@
 import csv
 from collections.abc import Iterator
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import MAX_EMAX, MIN_EMIN, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import TextIO
 
@@ -19,6 +19,16 @@ class Measurement:
     value: Decimal
     direction: str
     row_number: int
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """A metric's original measurements and regression decision."""
+
+    metric: str
+    baseline: Measurement
+    candidate: Measurement
+    regressed: bool
 
 
 def _read_records(csv_file: TextIO) -> Iterator[tuple[int, list[str]]]:
@@ -135,3 +145,40 @@ def _validate_compatibility(
             f"(line {after.row_number})"
         )
     raise InputError("\n".join(details))
+
+
+def _is_regression(baseline: Measurement, candidate: Measurement) -> bool:
+    """Apply the 5% rule to positive values without rounding the threshold."""
+    before = baseline.value
+    after = candidate.value
+    lower_is_better = baseline.direction == "lower"
+
+    # Leading digits two or more places apart imply a change by a factor over ten.
+    gap = after.adjusted() - before.adjusted()
+    if abs(gap) >= 2:
+        return gap > 0 if lower_is_better else gap < 0
+
+    # Scale both values together so the baseline is in [1, 10).
+    # Multiplication by 1.05 or 0.95 adds at most three significant digits.
+    precision = max(len(before.as_tuple().digits), len(after.as_tuple().digits)) + 3
+    with localcontext(prec=precision, Emin=MIN_EMIN, Emax=MAX_EMAX, clamp=0):
+        shift = -before.adjusted()
+        scaled_before = before.scaleb(shift)
+        scaled_after = after.scaleb(shift)
+        if lower_is_better:
+            return scaled_after > scaled_before * Decimal("1.05")
+        return scaled_after < scaled_before * Decimal("0.95")
+
+
+def compare_measurements(
+    baseline: dict[str, Measurement],
+    candidate: dict[str, Measurement],
+) -> list[Comparison]:
+    """Validate compatibility and compare each metric in alphabetical order."""
+    _validate_compatibility(baseline, candidate)
+    results = []
+    for name in sorted(baseline):
+        before = baseline[name]
+        after = candidate[name]
+        results.append(Comparison(name, before, after, _is_regression(before, after)))
+    return results

@@ -1,10 +1,28 @@
 import csv
 import unittest
-from decimal import Decimal, InvalidOperation
+from dataclasses import FrozenInstanceError
+from decimal import (
+    MAX_EMAX,
+    MIN_ETINY,
+    ROUND_DOWN,
+    Decimal,
+    Inexact,
+    InvalidOperation,
+    getcontext,
+    localcontext,
+)
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import PropertyMock, patch
 
-from benchgate import InputError, Measurement, _validate_compatibility, load_measurements
+from benchgate import (
+    Comparison,
+    InputError,
+    Measurement,
+    _validate_compatibility,
+    compare_measurements,
+    load_measurements,
+)
 
 
 class LoadMeasurementsTests(unittest.TestCase):
@@ -399,3 +417,126 @@ class CompatibilityTests(unittest.TestCase):
             self.assertEqual(list(dataset), list(original))
             for name, measurement in original.items():
                 self.assertIs(dataset[name], measurement)
+
+
+class ComparisonTests(unittest.TestCase):
+    def assert_verdict(
+        self, direction: str, before: str, after: str, regressed: bool
+    ) -> None:
+        baseline = {"metric": Measurement(Decimal(before), direction, 2)}
+        candidate = {"metric": Measurement(Decimal(after), direction, 7)}
+        results = compare_measurements(baseline, candidate)
+        self.assertEqual(len(results), 1)
+        self.assertIs(results[0].regressed, regressed)
+
+    def test_equal_improved_and_worse_noninteger_values(self) -> None:
+        for direction, after, regressed in (
+            ("lower", "0.1", False),
+            ("lower", "0.01", False),
+            ("lower", "0.104", False),
+            ("lower", "0.105", False),
+            ("lower", "0.1050001", True),
+            ("higher", "0.1", False),
+            ("higher", "1", False),
+            ("higher", "0.096", False),
+            ("higher", "0.095", False),
+            ("higher", "0.0949999", True),
+        ):
+            with self.subTest(direction=direction, after=after):
+                self.assert_verdict(direction, "0.1", after, regressed)
+
+    def test_neighbors_of_thresholds_beyond_default_precision(self) -> None:
+        before = "1.0000000000000000000000000001"
+        for direction, after, regressed in (
+            ("lower", "1.050000000000000000000000000104", False),
+            ("lower", "1.050000000000000000000000000105", False),
+            ("lower", "1.050000000000000000000000000106", True),
+            ("higher", "0.950000000000000000000000000094", True),
+            ("higher", "0.950000000000000000000000000095", False),
+            ("higher", "0.950000000000000000000000000096", False),
+        ):
+            with self.subTest(direction=direction, after=after):
+                self.assert_verdict(direction, before, after, regressed)
+
+    def test_extreme_exponents_and_changes_of_magnitude(self) -> None:
+        # The three-digit coefficients place the leading digit two positions higher.
+        for exponent in (1000000, -1000000, MAX_EMAX - 2, MIN_ETINY):
+            for direction, after, regressed in (
+                ("lower", "105", False),
+                ("lower", "106", True),
+                ("higher", "95", False),
+                ("higher", "94", True),
+            ):
+                with self.subTest(exponent=exponent, direction=direction, after=after):
+                    scale = f"e{exponent}"
+                    self.assert_verdict(direction, "100" + scale, after + scale, regressed)
+
+        for direction in ("lower", "higher"):
+            with self.subTest(direction=direction):
+                self.assert_verdict(
+                    direction, "1e-1000000", "1e+1000000", direction == "lower"
+                )
+                self.assert_verdict(
+                    direction, "1e+1000000", "1e-1000000", direction == "higher"
+                )
+
+    def test_caller_decimal_context_is_respected_and_preserved(self) -> None:
+        with localcontext(prec=2, rounding=ROUND_DOWN, Emin=-2, Emax=2, clamp=1) as ctx:
+            ctx.traps[Inexact] = True
+            ctx.clear_flags()
+            original = repr(ctx)
+            self.assert_verdict("lower", "9.99e+1000000", "10.4895e+1000000", False)
+            self.assert_verdict("higher", "1.01e-1000000", "0.9594e-1000000", True)
+            self.assertIs(getcontext(), ctx)
+            self.assertEqual(repr(ctx), original)
+
+    def test_sorted_independent_results_reuse_original_measurements(self) -> None:
+        baseline = {
+            "rate": Measurement(Decimal("200"), "higher", 2),
+            "accuracy": Measurement(Decimal("0.90"), "higher", 3),
+            "latency": Measurement(Decimal("10"), "lower", 4),
+        }
+        candidate = {
+            "latency": Measurement(Decimal("11"), "lower", 5),
+            "rate": Measurement(Decimal("189"), "higher", 7),
+            "accuracy": Measurement(Decimal("0.99"), "higher", 9),
+        }
+        original_baseline = baseline.copy()
+        original_candidate = candidate.copy()
+        results = compare_measurements(baseline, candidate)
+
+        self.assertIsInstance(results, list)
+        self.assertEqual(
+            [(result.metric, result.regressed) for result in results],
+            [("accuracy", False), ("latency", True), ("rate", True)],
+        )
+        self.assertEqual(compare_measurements(baseline, candidate), results)
+        self.assertEqual(list(baseline), list(original_baseline))
+        self.assertEqual(list(candidate), list(original_candidate))
+        for result in results:
+            name = result.metric
+            self.assertIsInstance(result, Comparison)
+            self.assertIs(baseline[name], original_baseline[name])
+            self.assertIs(candidate[name], original_candidate[name])
+            self.assertIs(result.baseline, baseline[name])
+            self.assertIs(result.candidate, candidate[name])
+
+        with self.assertRaises(FrozenInstanceError):
+            results[0].regressed = True
+
+    def test_incompatibility_is_reported_before_reading_values(self) -> None:
+        rate = Measurement(Decimal("100"), "higher", 2)
+        cost = Measurement(Decimal("2"), "lower", 3)
+        baseline = {"rate": rate, "cost": cost}
+        for candidate, problem in (
+            ({"rate": rate}, "missing"),
+            ({**baseline, "size": Measurement(Decimal("1"), "lower", 4)}, "unexpected"),
+            ({"rate": rate, "cost": Measurement(Decimal("2"), "higher", 4)}, "direction"),
+        ):
+            with self.subTest(problem=problem):
+                with patch.object(
+                    Measurement, "value", create=True, new_callable=PropertyMock
+                ) as value:
+                    with self.assertRaisesRegex(InputError, problem):
+                        compare_measurements(baseline, candidate)
+                    value.assert_not_called()
