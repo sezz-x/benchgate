@@ -1,0 +1,4 @@
+metric,value,direction
+accuracy,0.92,higher
+throughput,190,higher
+latency_ms,106,lower
