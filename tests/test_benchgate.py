@@ -1529,3 +1529,356 @@ class OutputDeliveryTests(unittest.TestCase):
                 with patch.object(out, "write", side_effect=error):
                     with self.assertRaises(type(error)):
                         benchgate.main(args)
+
+
+WAVE_DASH = "\u301c"
+FULLWIDTH_TILDE = "\uff5e"  # CP932 encodes both characters as the bytes 81 60.
+ESCAPED_CHARACTER = re.compile(r"\\(?:x([0-9a-f]{2})|u([0-9a-f]{4})|U([0-9a-f]{8}))")
+
+
+def decode_displayed_name(display: str) -> str:
+    """Recover a metric name from one text-report name cell."""
+    if display.startswith(("'", '"')):
+        return ast.literal_eval(display)
+    # Unquoted names never contain a literal backslash, so each one starts an escape.
+    return ESCAPED_CHARACTER.sub(
+        lambda match: chr(int(next(filter(None, match.groups())), 16)), display
+    )
+
+
+def write_measurements(path: Path, rows: list[tuple[str, str, str]]) -> Path:
+    with path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.writer(file, lineterminator="\n")
+        writer.writerow(["metric", "value", "direction"])
+        writer.writerows(rows)
+    return path
+
+
+class MetricIdentityOutputTests(unittest.TestCase):
+    """Distinct metric names must stay distinguishable in every output encoding."""
+
+    def setUp(self) -> None:
+        folder = TemporaryDirectory(prefix="identity ")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def pair(self, candidate_values: dict[str, str], direction: str = "lower") -> list[Path]:
+        names = list(candidate_values)
+        baseline = [(name, "1", "lower") for name in names]
+        candidate = [(name, candidate_values[name], direction) for name in names]
+        return [
+            write_measurements(self.folder / "baseline.csv", baseline),
+            write_measurements(self.folder / "candidate.csv", candidate),
+        ]
+
+    def run_encoded(self, encoding: str, *args: object) -> tuple[int, str, str]:
+        out_bytes, err_bytes = io.BytesIO(), io.BytesIO()
+        out = io.TextIOWrapper(out_bytes, encoding=encoding, errors="strict", newline="")
+        err = io.TextIOWrapper(err_bytes, encoding=encoding, errors="strict", newline="")
+        with redirect_stdout(out), redirect_stderr(err):
+            code = benchgate.main([str(arg) for arg in args])
+        out.flush()
+        err.flush()
+        for stream in (out, err):
+            self.assertEqual((stream.encoding, stream.errors), (encoding, "strict"))
+        return code, out_bytes.getvalue().decode(encoding), err_bytes.getvalue().decode(encoding)
+
+    def verdicts(self, report: str) -> dict[str, str]:
+        rows = [line.rsplit(None, 4) for line in report.rstrip("\n").split("\n")[1:]]
+        displays = [row[0] for row in rows]
+        self.assertEqual(len(set(displays)), len(displays), f"indistinguishable: {displays}")
+        return {decode_displayed_name(row[0]): row[4] for row in rows}
+
+    def test_cp932_keeps_lossy_names_distinct(self) -> None:
+        paths = self.pair({WAVE_DASH: "2", FULLWIDTH_TILDE: "1"})
+
+        code, out, err = self.run_encoded("cp932", *paths)
+
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(self.verdicts(out), {WAVE_DASH: "FAIL", FULLWIDTH_TILDE: "PASS"})
+        self.assertIn("\\u301c", out)
+        self.assertIn(FULLWIDTH_TILDE, out, "faithfully encodable names stay readable")
+
+    def test_identities_survive_each_encoding(self) -> None:
+        values = {
+            WAVE_DASH: "2",
+            FULLWIDTH_TILDE: "1",
+            "d\u00e9bit": "1",
+            "\u5ef6\u8fdf": "1",
+            "\\u301c": "1",
+            "C:\\temp": "1",
+            "tab\tname": "1",
+            WAVE_DASH + "\nline": "2",
+            "plain": "1",
+        }
+        expected = {name: "FAIL" if value == "2" else "PASS" for name, value in values.items()}
+        paths = self.pair(values)
+        for encoding in ("utf-8", "ascii", "cp1252", "cp932"):
+            with self.subTest(encoding=encoding):
+                code, out, err = self.run_encoded(encoding, *paths)
+                self.assertEqual((code, err), (1, ""))
+                self.assertEqual(self.verdicts(out), expected)
+                for line in out.rstrip("\n").split("\n"):
+                    self.assertTrue(line.isprintable(), repr(line))
+
+        _, utf8, _ = self.run_encoded("utf-8", *paths)
+        for name in (WAVE_DASH, FULLWIDTH_TILDE, "d\u00e9bit", "\u5ef6\u8fdf"):
+            self.assertIn("\n" + name + " ", utf8, "UTF-8 output keeps names readable")
+        _, cp1252, _ = self.run_encoded("cp1252", *paths)
+        self.assertIn("\nd\u00e9bit ", cp1252)
+        self.assertIn("\n\\u5ef6\\u8fdf ", cp1252)
+        _, ascii_text, _ = self.run_encoded("ascii", *paths)
+        self.assertTrue(ascii_text.isascii())
+        self.assertIn("\nd\\xe9bit ", ascii_text)
+
+    def test_escaped_character_differs_from_literal_backslash_text(self) -> None:
+        paths = self.pair({WAVE_DASH: "2", "\\u301c": "1"})
+        for encoding in ("ascii", "cp932"):
+            with self.subTest(encoding=encoding):
+                _, out, _ = self.run_encoded(encoding, *paths)
+                displays = {row.rsplit(None, 4)[0] for row in out.split("\n")[1:] if row}
+                self.assertEqual(displays, {"\\u301c", "'\\\\u301c'"})
+
+    def test_cp932_json_preserves_original_identities(self) -> None:
+        paths = self.pair({WAVE_DASH: "2", FULLWIDTH_TILDE: "1"})
+
+        code, out, err = self.run_encoded("cp932", *paths, "--json")
+
+        self.assertEqual((code, err), (1, ""))
+        report = json.loads(out)
+        self.assertEqual(report["regressions"], [WAVE_DASH])
+        self.assertEqual(
+            [entry["metric"] for entry in report["metrics"]], sorted([WAVE_DASH, FULLWIDTH_TILDE])
+        )
+
+    def test_cp932_diagnostics_keep_names_distinct(self) -> None:
+        paths = self.pair({WAVE_DASH: "1", FULLWIDTH_TILDE: "1"}, direction="higher")
+
+        code, out, err = self.run_encoded("cp932", *paths)
+
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("direction mismatch for '\\u301c'", err)
+        self.assertIn(f"direction mismatch for '{FULLWIDTH_TILDE}'", err)
+
+    def test_cp932_subprocess_reproduction(self) -> None:
+        paths = self.pair({WAVE_DASH: "2", FULLWIDTH_TILDE: "1"})
+        environment = {**os.environ, "PYTHONIOENCODING": "cp932"}
+        for mode in ((), ("--json",)):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [sys.executable, "-B", str(APP), *map(str, paths), *mode],
+                    cwd=ROOT, env=environment, capture_output=True, timeout=30, check=False,
+                )
+                self.assertEqual((result.returncode, result.stderr), (1, b""))
+                out = result.stdout.decode("cp932").replace("\r\n", "\n")
+                if mode:
+                    self.assertEqual(json.loads(out)["regressions"], [WAVE_DASH])
+                else:
+                    self.assertEqual(result.stdout.count(b"\x81\x60"), 1)
+                    self.assertEqual(
+                        self.verdicts(out), {WAVE_DASH: "FAIL", FULLWIDTH_TILDE: "PASS"}
+                    )
+
+
+class DiagnosticLimitTests(unittest.TestCase):
+    """Input errors stay brief and useful however large the offending input is."""
+
+    def setUp(self) -> None:
+        folder = TemporaryDirectory(prefix="diagnostics ")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.path = self.folder / "measurements.csv"
+
+    def load_error(self, rows: list[tuple[str, str, str]]) -> InputError:
+        write_measurements(self.path, rows)
+        with self.assertRaises(InputError) as caught:
+            load_measurements(self.path)
+        return caught.exception
+
+    def compatibility_error(
+        self, baseline: dict[str, Measurement], candidate: dict[str, Measurement]
+    ) -> str:
+        with self.assertRaises(InputError) as caught:
+            _validate_compatibility(baseline, candidate)
+        return str(caught.exception)
+
+    def test_short_diagnostics_are_unchanged(self) -> None:
+        location = f"{self.path}: line 2: metric 'score'"
+        for rows, message in (
+            ([("score", "oops", "lower")], f"{location}: invalid decimal value 'oops'"),
+            (
+                [("score", "1", "up")],
+                f"{location}: invalid direction 'up', expected 'higher' or 'lower'",
+            ),
+            (
+                [("score", "1", "lower"), ("score", "2", "lower")],
+                f"{self.path}: line 3: duplicate metric 'score', first seen on line 2",
+            ),
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(str(self.load_error(rows)), message)
+
+        one = Measurement(Decimal("1"), "lower", 2)
+        self.assertEqual(
+            self.compatibility_error({"cost": one, "rate": one, "x": one}, {"x": one}),
+            "missing from candidate: ['cost', 'rate']",
+        )
+        self.assertEqual(
+            self.compatibility_error({"x": one}, {"x": Measurement(Decimal("1"), "higher", 7)}),
+            "direction mismatch for 'x': baseline lower (line 2), candidate higher (line 7)",
+        )
+
+    def test_preview_limit_boundary(self) -> None:
+        for length, truncated in ((80, False), (81, True)):
+            with self.subTest(length=length):
+                message = str(self.load_error([("score", "z" * length, "lower")]))
+                self.assertEqual("truncated" in message, truncated)
+                self.assertIn(repr("z" * 80), message)
+
+    def test_thousands_of_direction_mismatches_show_first_five_sorted(self) -> None:
+        names = [f"m{index:04d}" for index in range(3000)]
+        order = names[::-1]
+        baseline = {name: Measurement(Decimal("1"), "lower", 2 + i) for i, name in enumerate(order)}
+        candidate = {
+            name: Measurement(Decimal("1"), "higher", 9 + i) for i, name in enumerate(order)
+        }
+
+        lines = self.compatibility_error(baseline, candidate).split("\n")
+
+        self.assertEqual(len(lines), 6)
+        for line, name in zip(lines[:5], names):
+            before, after = baseline[name].row_number, candidate[name].row_number
+            self.assertEqual(
+                line,
+                f"direction mismatch for {name!r}: baseline lower (line {before}), "
+                f"candidate higher (line {after})",
+            )
+        self.assertEqual(lines[5], "... and 2995 more direction mismatches")
+
+    def test_thousands_of_missing_and_unexpected_names(self) -> None:
+        one = Measurement(Decimal("1"), "lower", 2)
+        shared = {"shared": one}
+        baseline = {**{f"a{index:04d}": one for index in reversed(range(3000))}, **shared}
+        candidate = {**{f"b{index:04d}": one for index in range(2000)}, **shared}
+
+        message = self.compatibility_error(baseline, candidate)
+
+        self.assertEqual(
+            message.split("\n"),
+            [
+                "missing from candidate: ['a0000', 'a0001', 'a0002', 'a0003', 'a0004'] "
+                "and 2995 more",
+                "unexpected in candidate: ['b0000', 'b0001', 'b0002', 'b0003', 'b0004'] "
+                "and 1995 more",
+            ],
+        )
+        self.assertNotIn("shared", message)
+
+    def test_omitted_counts_at_the_problem_limit(self) -> None:
+        one = Measurement(Decimal("1"), "lower", 2)
+        for count, suffix in ((1, ""), (5, ""), (6, " and 1 more"), (7, " and 2 more")):
+            with self.subTest(count=count):
+                baseline = {f"n{index}": one for index in range(count)} | {"x": one}
+                message = self.compatibility_error(baseline, {"x": one})
+                shown = [f"n{index}" for index in range(min(count, 5))]
+                self.assertEqual(message, f"missing from candidate: {shown}{suffix}")
+
+    def test_long_invalid_decimal_is_previewed(self) -> None:
+        text = "1" * 131_071 + "x"
+
+        error = self.load_error([("score", text, "lower")])
+
+        self.assertEqual(
+            str(error),
+            f"{self.path}: line 2: metric 'score': invalid decimal value "
+            f"{'1' * 80!r} [truncated: 131072 characters]",
+        )
+        self.assertIsInstance(error.__cause__, InvalidOperation)
+
+    def test_long_invalid_direction_is_previewed(self) -> None:
+        error = self.load_error([("score", "1", "h" * 100_000)])
+
+        self.assertEqual(
+            str(error),
+            f"{self.path}: line 2: metric 'score': invalid direction "
+            f"{'h' * 80!r} [truncated: 100000 characters], expected 'higher' or 'lower'",
+        )
+
+    def test_long_metric_names_are_previewed(self) -> None:
+        name = "n" * 50_000
+        preview = f"{'n' * 80!r} [truncated: 50000 characters]"
+        self.assertEqual(
+            str(self.load_error([(name, "1", "lower"), (name, "2", "lower")])),
+            f"{self.path}: line 3: duplicate metric {preview}, first seen on line 2",
+        )
+        self.assertEqual(
+            str(self.load_error([(name, "-1", "lower")])),
+            f"{self.path}: line 2: metric {preview}: value must be positive",
+        )
+
+        one = Measurement(Decimal("1"), "lower", 2)
+        missing = self.compatibility_error({name + "a": one, "x": one}, {name + "b": one, "x": one})
+        self.assertEqual(
+            missing,
+            f"missing from candidate: [{'n' * 80!r} [truncated: 50001 characters]]\n"
+            f"unexpected in candidate: [{'n' * 80!r} [truncated: 50001 characters]]",
+        )
+        mismatch = self.compatibility_error(
+            {name: one}, {name: Measurement(Decimal("1"), "higher", 4)}
+        )
+        self.assertEqual(
+            mismatch,
+            f"direction mismatch for {preview}: baseline lower (line 2), "
+            "candidate higher (line 4)",
+        )
+
+    def test_control_characters_in_truncated_fields_stay_escaped(self) -> None:
+        name = "\x1b[2J" + "\n\r\t\x07\u202e\u2028" * 20_000 + "end"
+        one = Measurement(Decimal("1"), "lower", 2)
+        messages = [
+            str(self.load_error([(name, "1", "lower"), (name, "1", "lower")])),
+            str(self.load_error([("score", "1", name)])),
+            self.compatibility_error({name: one, "x": one}, {"x": one}),
+            self.compatibility_error({name: one}, {name: Measurement(Decimal("1"), "higher", 3)}),
+        ]
+        for message in messages:
+            with self.subTest(message=message[:60]):
+                self.assertEqual(len(message.split("\n")), 1)
+                self.assertTrue(message.isprintable(), repr(message[:200]))
+                self.assertIn("[truncated: 120007 characters]", message)
+                self.assertLess(len(message), 1_000 + len(str(self.path)))
+
+    def test_worst_case_compatibility_message_stays_within_budget(self) -> None:
+        # Unprintable astral characters have the longest repr() escapes: \U000e0001.
+        names = [chr(0xE0001) * 1_000 + str(index) for index in range(10)]
+        baseline = {name: Measurement(Decimal("1"), "lower", 2) for name in names}
+        candidate = {name: Measurement(Decimal("1"), "higher", 3) for name in names}
+
+        message = self.compatibility_error(baseline, candidate)
+
+        self.assertEqual(len(message.split("\n")), 6)
+        self.assertLess(len(message), 5_000)
+
+    def test_command_line_stderr_is_bounded_in_both_modes(self) -> None:
+        names = [f"m{index:05d}" for index in range(10_000)]
+        mismatched = (
+            write_measurements(self.folder / "base.csv", [(n, "1", "lower") for n in names]),
+            write_measurements(self.folder / "cand.csv", [(n, "1", "higher") for n in names]),
+        )
+        long_value = (
+            write_measurements(self.folder / "ok.csv", [("x", "1", "lower")]),
+            write_measurements(self.folder / "long.csv", [("x", "1" * 131_071 + "x", "lower")]),
+        )
+        for paths, detail in (
+            (mismatched, "... and 9995 more direction mismatches"),
+            (long_value, "[truncated: 131072 characters]"),
+        ):
+            for mode in ((), ("--json",)):
+                with self.subTest(detail=detail, mode=mode):
+                    out, err = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out), redirect_stderr(err):
+                        code = benchgate.main([*map(str, paths), *mode])
+                    self.assertEqual((code, out.getvalue()), (2, ""))
+                    self.assertIn(detail, err.getvalue())
+                    self.assertIn(str(paths[1]) if paths is long_value else "line 2", err.getvalue())
+                    self.assertLess(len(err.getvalue().encode("utf-8")), 2_000)

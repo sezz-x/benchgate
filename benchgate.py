@@ -19,6 +19,26 @@ class InputError(ValueError):
     """The input file contains invalid benchmark data."""
 
 
+# Diagnostics stay brief for any input: a field is previewed to at most this many
+# characters, and each compatibility category lists at most this many problems.
+_PREVIEW_CHARACTERS = 80
+_MAX_LISTED_PROBLEMS = 5
+
+
+def _preview(text: str) -> str:
+    """Quote a field for a diagnostic, shortening a long one with an explicit marker."""
+    if len(text) <= _PREVIEW_CHARACTERS:
+        return repr(text)
+    return f"{text[:_PREVIEW_CHARACTERS]!r} [truncated: {len(text)} characters]"
+
+
+def _listed(names: list[str]) -> str:
+    """Show the first few sorted names and count the rest."""
+    shown = ", ".join(map(_preview, names[:_MAX_LISTED_PROBLEMS]))
+    omitted = len(names) - _MAX_LISTED_PROBLEMS
+    return f"[{shown}]" + (f" and {omitted} more" if omitted > 0 else "")
+
+
 @dataclass(frozen=True)
 class Measurement:
     """A benchmark value, its preferred direction, and its starting line."""
@@ -60,7 +80,7 @@ def _parse_value(text: str, source: str) -> Decimal:
     try:
         value = Decimal(text)
     except InvalidOperation as error:
-        raise InputError(f"{source}: invalid decimal value {text!r}") from error
+        raise InputError(f"{source}: invalid decimal value {_preview(text)}") from error
 
     if not value.is_finite():
         raise InputError(f"{source}: value must be finite")
@@ -97,14 +117,16 @@ def load_measurements(path: Path) -> dict[str, Measurement]:
             if metric in measurements:
                 first_line = measurements[metric].row_number
                 raise InputError(
-                    f"{location}: duplicate metric {metric!r}, first seen on line {first_line}"
+                    f"{location}: duplicate metric {_preview(metric)}, "
+                    f"first seen on line {first_line}"
                 )
 
-            source = f"{location}: metric {metric!r}"
+            source = f"{location}: metric {_preview(metric)}"
             value = _parse_value(text, source)
             if direction not in ("higher", "lower"):
                 raise InputError(
-                    f"{source}: invalid direction {direction!r}, expected 'higher' or 'lower'"
+                    f"{source}: invalid direction {_preview(direction)}, "
+                    "expected 'higher' or 'lower'"
                 )
 
             measurements[metric] = Measurement(
@@ -129,9 +151,9 @@ def _validate_compatibility(
         unexpected = sorted(candidate_names - baseline_names)
         problems = []
         if missing:
-            problems.append(f"missing from candidate: {missing}")
+            problems.append(f"missing from candidate: {_listed(missing)}")
         if unexpected:
-            problems.append(f"unexpected in candidate: {unexpected}")
+            problems.append(f"unexpected in candidate: {_listed(unexpected)}")
         raise InputError("\n".join(problems))
 
     mismatches = [
@@ -142,15 +164,19 @@ def _validate_compatibility(
     if not mismatches:
         return
 
+    ordered = sorted(mismatches)
     details = []
-    for name in sorted(mismatches):
+    for name in ordered[:_MAX_LISTED_PROBLEMS]:
         before = baseline[name]
         after = candidate[name]
         details.append(
-            f"direction mismatch for {name!r}: baseline {before.direction} "
+            f"direction mismatch for {_preview(name)}: baseline {before.direction} "
             f"(line {before.row_number}), candidate {after.direction} "
             f"(line {after.row_number})"
         )
+    omitted = len(ordered) - _MAX_LISTED_PROBLEMS
+    if omitted > 0:
+        details.append(f"... and {omitted} more direction mismatches")
     raise InputError("\n".join(details))
 
 
@@ -324,13 +350,35 @@ def _discard_failed_buffer(stream: TextIO, fd: int | None) -> None:
             os.dup2(sink.fileno(), fd)
 
 
+def _faithful_character(character: str, encoding: str) -> str:
+    """Return the character, or its backslash escape if the encoding would alter it."""
+    try:
+        if character.encode(encoding).decode(encoding) == character:
+            return character
+    except UnicodeError:
+        pass
+    return character.encode("ascii", errors="backslashreplace").decode("ascii")
+
+
+def _faithful_text(text: str, encoding: str) -> str:
+    """Escape each character that cannot round-trip unchanged through the encoding."""
+    # Some codecs map distinct characters to the same bytes; CP932 does so for
+    # U+301C and U+FF5E. Checking the round trip catches that as well as errors.
+    try:
+        if text.encode(encoding).decode(encoding) == text:
+            return text
+    except UnicodeError:
+        pass
+    return "".join(_faithful_character(character, encoding) for character in text)
+
+
 def _write_text(stream: TextIO | None, text: str) -> str | None:
     """Write once and flush, returning a diagnostic reason on delivery failure."""
     if stream is None or getattr(stream, "closed", False):
         return "stream unavailable"
     encoding = getattr(stream, "encoding", None)
     if encoding:
-        text = text.encode(encoding, errors="backslashreplace").decode(encoding)
+        text = _faithful_text(text, encoding)
 
     try:
         fd = stream.fileno()
