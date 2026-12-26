@@ -4,6 +4,7 @@ import errno
 import io
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -1882,3 +1883,207 @@ class DiagnosticLimitTests(unittest.TestCase):
                     self.assertIn(detail, err.getvalue())
                     self.assertIn(str(paths[1]) if paths is long_value else "line 2", err.getvalue())
                     self.assertLess(len(err.getvalue().encode("utf-8")), 2_000)
+
+
+class SilentDataLossRegressionTests(unittest.TestCase):
+    """Guard against loaders that silently drop, merge or rewrite measurements."""
+
+    LATE_REGRESSION = "metric_0042"
+    LATE_POSITION = 1100  # Zero-based input position, after the first 1,000 records.
+    NAMES = [f"metric_{index:04d}" for index in range(1500)]
+
+    def setUp(self) -> None:
+        folder = TemporaryDirectory(prefix="data loss ")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def write_bytes(self, name: str, data: bytes) -> Path:
+        path = self.folder / name
+        path.write_bytes(data)
+        return path
+
+    def run_json(self, *paths: Path) -> tuple[int, dict]:
+        result = subprocess.run(
+            [sys.executable, "-B", str(APP), *map(str, paths), "--json"],
+            cwd=ROOT, capture_output=True, timeout=60, check=False,
+        )
+        self.assertEqual(result.stderr, b"")
+        return result.returncode, json.loads(result.stdout)
+
+    def large_order(self, seed: int) -> list[str]:
+        order = list(self.NAMES)
+        random.Random(seed).shuffle(order)
+        order.remove(self.LATE_REGRESSION)
+        order.insert(self.LATE_POSITION, self.LATE_REGRESSION)
+        return order
+
+    def large_pair(self, baseline_seed: int, candidate_seed: int) -> tuple[Path, Path]:
+        def direction(name: str) -> str:
+            return "higher" if int(name[-4:]) % 2 else "lower"
+
+        baseline = [(name, "100", direction(name)) for name in self.large_order(baseline_seed)]
+        candidate = [
+            (name, "106" if name == self.LATE_REGRESSION else "100", direction(name))
+            for name in self.large_order(candidate_seed)
+        ]
+        return (
+            write_measurements(self.folder / f"baseline {baseline_seed}.csv", baseline),
+            write_measurements(self.folder / f"candidate {candidate_seed}.csv", candidate),
+        )
+
+    def test_large_dataset_loads_every_record(self) -> None:
+        baseline, _ = self.large_pair(1, 1)
+
+        measurements = load_measurements(baseline)
+
+        self.assertEqual(len(measurements), 1500)
+        self.assertEqual(set(measurements), set(self.NAMES))
+        self.assertEqual(
+            measurements[self.LATE_REGRESSION].row_number, self.LATE_POSITION + 2
+        )
+
+    def test_large_dataset_reports_only_the_late_regression(self) -> None:
+        for seeds in ((1, 1), (1, 2), (3, 4)):
+            with self.subTest(seeds=seeds):
+                baseline, candidate = self.large_pair(*seeds)
+                results = compare_measurements(
+                    load_measurements(baseline), load_measurements(candidate)
+                )
+                self.assertEqual([result.metric for result in results], self.NAMES)
+                self.assertEqual(
+                    [result.metric for result in results if result.regressed],
+                    [self.LATE_REGRESSION],
+                )
+
+    def test_large_dataset_command_line_json(self) -> None:
+        for seeds in ((1, 1), (1, 2)):
+            with self.subTest(seeds=seeds):
+                code, report = self.run_json(*self.large_pair(*seeds))
+                self.assertEqual(code, 1)
+                self.assertEqual(report["regressions"], [self.LATE_REGRESSION])
+                self.assertEqual([entry["metric"] for entry in report["metrics"]], self.NAMES)
+                self.assertEqual(
+                    [entry["metric"] for entry in report["metrics"] if entry["regressed"]],
+                    [self.LATE_REGRESSION],
+                )
+
+    def test_repeated_leading_plus_signs_are_rejected(self) -> None:
+        for text in ("++1", "+++1", "++1.5", "++1e3", "+-1", "-+1"):
+            with self.subTest(value=text):
+                path = self.write_bytes(
+                    "signs.csv", f"metric,value,direction\nok,1,lower\nscore,{text},lower\n".encode()
+                )
+                with self.assertRaises(InputError) as caught:
+                    load_measurements(path)
+                self.assertEqual(
+                    str(caught.exception),
+                    f"{path}: line 3: metric 'score': invalid decimal value {text!r}",
+                )
+                self.assertIsInstance(caught.exception.__cause__, InvalidOperation)
+
+    def test_single_leading_plus_remains_valid(self) -> None:
+        path = self.write_bytes(
+            "plus.csv", b"metric,value,direction\nrate,+1,higher\nshare,+0.90,higher\n"
+        )
+
+        measurements = load_measurements(path)
+
+        self.assertEqual(measurements["rate"], Measurement(Decimal("1"), "higher", 2))
+        self.assertEqual(measurements["share"].value.as_tuple(), Decimal("0.90").as_tuple())
+        regressed = self.write_bytes("lower.csv", b"metric,value,direction\nrate,+0.94,higher\nshare,+0.90,higher\n")
+        verdicts = compare_measurements(measurements, load_measurements(regressed))
+        self.assertEqual([(item.metric, item.regressed) for item in verdicts], [("rate", True), ("share", False)])
+
+    def crlf_files(self, record_end: bytes) -> tuple[Path, Path]:
+        def data(crlf_value: bytes, lf_value: bytes) -> bytes:
+            return record_end.join((
+                b"metric,value,direction",
+                b'"a\r\nb",' + crlf_value + b",lower",
+                b'"a\nb",' + lf_value + b",lower",
+                b"",
+            ))
+
+        return (
+            self.write_bytes("crlf baseline.csv", data(b"1", b"1")),
+            self.write_bytes("crlf candidate.csv", data(b"2", b"1")),
+        )
+
+    def test_embedded_crlf_and_lf_names_stay_distinct(self) -> None:
+        for record_end in (b"\n", b"\r\n"):
+            with self.subTest(record_end=record_end):
+                baseline, candidate = self.crlf_files(record_end)
+
+                before = load_measurements(baseline)
+
+                self.assertEqual(
+                    before,
+                    {
+                        "a\r\nb": Measurement(Decimal("1"), "lower", 2),
+                        "a\nb": Measurement(Decimal("1"), "lower", 4),
+                    },
+                )
+                results = compare_measurements(before, load_measurements(candidate))
+                self.assertEqual(
+                    [(item.metric, item.regressed) for item in results],
+                    [("a\nb", False), ("a\r\nb", True)],
+                )
+                report = json.loads(format_json_report(results))
+                self.assertEqual([entry["metric"] for entry in report["metrics"]], ["a\nb", "a\r\nb"])
+                self.assertEqual(report["regressions"], ["a\r\nb"])
+
+    def test_embedded_crlf_compatibility_and_command_line(self) -> None:
+        baseline, candidate = self.crlf_files(b"\n")
+        lf_only = self.write_bytes("lf only.csv", b'metric,value,direction\n"a\nb",1,lower\n')
+        with self.assertRaises(InputError) as caught:
+            compare_measurements(load_measurements(baseline), load_measurements(lf_only))
+        self.assertEqual(str(caught.exception), "missing from candidate: ['a\\r\\nb']")
+
+        code, report = self.run_json(baseline, candidate)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["regressions"], ["a\r\nb"])
+        self.assertEqual([entry["metric"] for entry in report["metrics"]], ["a\nb", "a\r\nb"])
+
+    def nul_files(self) -> tuple[Path, Path]:
+        return (
+            self.write_bytes("nul baseline.csv", b'metric,value,direction\na\x00b,1,lower\n"ab",1,lower\n'),
+            self.write_bytes("nul candidate.csv", b'metric,value,direction\n"ab",1,lower\na\x00b,2,lower\n'),
+        )
+
+    def test_embedded_nul_names_stay_distinct(self) -> None:
+        baseline, candidate = self.nul_files()
+
+        before, after = load_measurements(baseline), load_measurements(candidate)
+
+        self.assertEqual(
+            before,
+            {
+                "a\x00b": Measurement(Decimal("1"), "lower", 2),
+                "ab": Measurement(Decimal("1"), "lower", 3),
+            },
+        )
+        self.assertEqual(after["a\x00b"], Measurement(Decimal("2"), "lower", 3))
+        self.assertEqual(after["ab"], Measurement(Decimal("1"), "lower", 2))
+        results = compare_measurements(before, after)
+        self.assertEqual(
+            [(item.metric, item.regressed) for item in results], [("a\x00b", True), ("ab", False)]
+        )
+
+    def test_embedded_nul_reports_are_safe_and_exact(self) -> None:
+        baseline, candidate = self.nul_files()
+        results = compare_measurements(load_measurements(baseline), load_measurements(candidate))
+
+        text = format_text_report(results)
+        self.assertNotIn("\x00", text)
+        lines = text.split("\n")
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all(line.isprintable() for line in lines))
+        self.assertEqual(lines[1].rsplit(None, 4), ["'a\\x00b'", "1", "2", "lower", "FAIL"])
+        self.assertEqual(lines[2].rsplit(None, 4), ["ab", "1", "1", "lower", "PASS"])
+
+        serialized = format_json_report(results)
+        self.assertIn('"a\\u0000b"', serialized)
+        self.assertEqual(json.loads(serialized)["regressions"], ["a\x00b"])
+        code, report = self.run_json(baseline, candidate)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["regressions"], ["a\x00b"])
+        self.assertEqual([entry["metric"] for entry in report["metrics"]], ["a\x00b", "ab"])
