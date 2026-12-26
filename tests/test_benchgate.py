@@ -2087,3 +2087,98 @@ class SilentDataLossRegressionTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(report["regressions"], ["a\x00b"])
         self.assertEqual([entry["metric"] for entry in report["metrics"]], ["a\x00b", "ab"])
+
+
+class HelpDeliveryTests(unittest.TestCase):
+    """Help is output too: a failed delivery must not look like success."""
+
+    command = OutputDeliveryTests.command
+    assert_output_failure = OutputDeliveryTests.assert_output_failure
+
+    def run_in_process(self, out: object, *args: str) -> tuple[int, str]:
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as stop:
+                benchgate.main(list(args))
+        return stop.exception.code, err.getvalue()
+
+    def test_help_is_delivered_unchanged(self) -> None:
+        # Match the redirected stdout used by run_in_process for argparse color detection.
+        with redirect_stdout(io.StringIO()):
+            expected = benchgate._build_parser().format_help()
+        for args in (("-h",), ("--help",), ("--help", "--bogus"), ("only.csv", "-h")):
+            with self.subTest(args=args):
+                out = io.StringIO()
+                self.assertEqual(self.run_in_process(out, *args), (0, ""))
+                self.assertEqual(out.getvalue(), expected)
+        for flag in ("-h", "--help"):
+            with self.subTest(process=flag):
+                result = subprocess.run(
+                    self.command(flag), capture_output=True, text=True, timeout=30
+                )
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertIn("usage:", result.stdout)
+                self.assertIn("--json", result.stdout)
+
+    def test_closed_pipe_reports_help_output_failure(self) -> None:
+        for flag in ("-h", "--help"):
+            for unbuffered in (False, True):
+                with self.subTest(flag=flag, unbuffered=unbuffered):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    with os.fdopen(write_fd, "wb") as sink:
+                        result = subprocess.run(
+                            self.command(flag, unbuffered=unbuffered), stdout=sink,
+                            stderr=subprocess.PIPE, text=True, timeout=30,
+                        )
+                    self.assert_output_failure(result.returncode, result.stderr)
+                    self.assertNotIn("usage", result.stderr.lower())
+                    if os.name == "nt":
+                        self.assertIn("pipe", result.stderr.lower())
+
+    def test_read_only_output_descriptor_reports_help_output_failure(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "output"
+            path.write_bytes(b"unchanged")
+            with path.open("rb") as sink:
+                result = subprocess.run(
+                    self.command("--help"), stdout=sink, stderr=subprocess.PIPE,
+                    text=True, timeout=30,
+                )
+            self.assert_output_failure(result.returncode, result.stderr)
+            self.assertEqual(path.read_bytes(), b"unchanged")
+
+    def test_unavailable_stdout_reports_help_output_failure(self) -> None:
+        closed = io.StringIO()
+        closed.close()
+        invalid = io.StringIO()
+        with patch.object(invalid, "fileno", return_value=2**30):
+            for out in (None, closed, invalid):
+                with self.subTest(out=out):
+                    code, err = self.run_in_process(out, "--help")
+                    self.assert_output_failure(code, err)
+                    self.assertNotIn("usage", err.lower(), "help must not move to stderr")
+
+    def test_help_write_and_flush_failures(self) -> None:
+        for operation in ("write", "flush"):
+            for error in (
+                BrokenPipeError(errno.EPIPE, "broken pipe"),
+                OSError(errno.ENOSPC, "disk full"),
+            ):
+                with self.subTest(operation=operation, error=error):
+                    out = io.StringIO()
+                    with patch.object(out, operation, side_effect=error) as failure:
+                        code, err = self.run_in_process(out, "-h")
+                    self.assert_output_failure(code, err)
+                    failure.assert_called_once()
+
+    def test_usage_errors_keep_exit_2_when_stdout_is_unavailable(self) -> None:
+        closed = io.StringIO()
+        closed.close()
+        for args in ((), ("--json",), ("a.csv", "b.csv", "c.csv"), ("a.csv", "b.csv", "--bogus")):
+            for out in (io.StringIO(), closed, None):
+                with self.subTest(args=args, out=out):
+                    code, err = self.run_in_process(out, *args)
+                    self.assertEqual(code, 2)
+                    self.assertIn("usage:", err)
+                    self.assertNotIn("Traceback", err)

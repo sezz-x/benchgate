@@ -298,6 +298,18 @@ EXIT_INVALID_INPUT = 2
 EXIT_OUTPUT_FAILURE = 3
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    """An argument parser whose help output reports delivery failures."""
+
+    def print_help(self, file: TextIO | None = None) -> None:
+        # argparse ignores write errors, so a lost help text would still exit 0.
+        stream = sys.stdout if file is None else file
+        failure = _write_text(stream, self.format_help())
+        if failure is not None:
+            _write_text(sys.stderr, f"benchgate: help output failed: {failure}\n")
+            self.exit(EXIT_OUTPUT_FAILURE)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Describe the command-line arguments."""
     options = {}
@@ -307,7 +319,7 @@ def _build_parser() -> argparse.ArgumentParser:
         # The formatter probes stdout before argparse applies the parser's color flag.
         options["color"] = False
         options["formatter_class"] = partial(argparse.HelpFormatter, color=False)
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         description=(
             "Compare two benchmark CSV files and report each metric that is "
             "more than 5% worse in the candidate."
