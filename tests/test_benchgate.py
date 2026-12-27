@@ -2182,3 +2182,409 @@ class HelpDeliveryTests(unittest.TestCase):
                     self.assertEqual(code, 2)
                     self.assertIn("usage:", err)
                     self.assertNotIn("Traceback", err)
+
+
+USAGE_ERRORS = (
+    ((), "the following arguments are required: baseline, candidate"),
+    (("a.csv",), "the following arguments are required: candidate"),
+    (("a.csv", "b.csv", "--bogus"), "unrecognized arguments: --bogus"),
+    (("a.csv", "b.csv", "c.csv", "d.csv"), "unrecognized arguments: c.csv d.csv"),
+)
+
+
+def fill_nonblocking_pipe(fd: int) -> None:
+    """Write until the pipe cannot accept even one more byte."""
+    os.set_blocking(fd, False)
+    for size in (4096, 1):
+        while True:
+            try:
+                if os.write(fd, b"x" * size) == 0:
+                    break
+            except OSError as error:
+                # Windows reports a full nonblocking pipe as ENOSPC.
+                if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOSPC):
+                    raise
+                break
+
+
+class UsageErrorDeliveryTests(unittest.TestCase):
+    """Invalid usage exits 2 and never touches stdout, whatever happens to stderr."""
+
+    command = OutputDeliveryTests.command
+
+    def run_usage(self, err: object, *args: str) -> tuple[object, str]:
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as stop:
+                benchgate.main(list(args))
+        return stop.exception.code, out.getvalue()
+
+    def launch(self, setup: str, *args: str, unbuffered: bool) -> subprocess.CompletedProcess:
+        """Run the application as __main__ after damaging its standard streams."""
+        code = (
+            "import os, runpy, sys\n"
+            f"{setup}\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        flags = ["-u"] if unbuffered else []
+        return subprocess.run(
+            [sys.executable, "-B", "-E", *flags, "-c", code, str(APP), *args],
+            capture_output=True, timeout=30,
+        )
+
+    def test_normal_stderr_keeps_the_argparse_layout(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            parser = benchgate._build_parser()
+            usage = parser.format_usage()
+        # argparse colors usage when FORCE_COLOR is inherited; compare the plain layout.
+        plain = {key: value for key, value in os.environ.items() if key != "FORCE_COLOR"}
+        plain["NO_COLOR"] = "1"
+        for args, message in USAGE_ERRORS:
+            with self.subTest(args=args):
+                err = io.StringIO()
+                self.assertEqual(self.run_usage(err, *args), (2, ""))
+                self.assertEqual(err.getvalue(), f"{usage}{parser.prog}: error: {message}\n")
+            for unbuffered in (False, True):
+                with self.subTest(process=args, unbuffered=unbuffered):
+                    result = subprocess.run(
+                        self.command(*args, unbuffered=unbuffered),
+                        capture_output=True, text=True, timeout=30, env=plain,
+                    )
+                    self.assertEqual((result.returncode, result.stdout), (2, ""))
+                    self.assertTrue(result.stderr.startswith("usage: benchgate.py"))
+                    self.assertTrue(result.stderr.endswith(f"benchgate.py: error: {message}\n"))
+
+    def test_unavailable_stderr_objects(self) -> None:
+        closed = io.StringIO()
+        closed.close()
+        invalid = io.StringIO()
+        with patch.object(invalid, "fileno", return_value=2**30):
+            for name, err in (("missing", None), ("closed", closed), ("invalid", invalid)):
+                for args, _ in USAGE_ERRORS:
+                    with self.subTest(stderr=name, args=args):
+                        self.assertEqual(self.run_usage(err, *args), (2, ""))
+
+    def test_stderr_write_and_flush_failures(self) -> None:
+        for operation in ("write", "flush"):
+            for error in (
+                BrokenPipeError(errno.EPIPE, "broken pipe"),
+                BlockingIOError(errno.EAGAIN, "would block"),
+                OSError(errno.ENOSPC, "disk full"),
+            ):
+                with self.subTest(operation=operation, error=error):
+                    err = io.StringIO()
+                    with patch.object(err, operation, side_effect=error) as failure:
+                        self.assertEqual(self.run_usage(err, "--bogus"), (2, ""))
+                    failure.assert_called_once()
+
+    def test_programming_errors_during_delivery_propagate(self) -> None:
+        err = io.StringIO()
+        with (
+            patch.object(err, "write", side_effect=RuntimeError("defect")),
+            redirect_stdout(io.StringIO()), redirect_stderr(err),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "defect"):
+                benchgate.main([])
+
+    def test_process_with_damaged_stderr(self) -> None:
+        for setup in (
+            "sys.stderr = None",
+            "sys.stderr.close()",
+            "os.close(2)",
+        ):
+            for unbuffered in (False, True):
+                for args, _ in USAGE_ERRORS:
+                    with self.subTest(setup=setup, unbuffered=unbuffered, args=args):
+                        result = self.launch(setup, *args, unbuffered=unbuffered)
+                        self.assertEqual(
+                            (result.returncode, result.stdout, result.stderr), (2, b"", b"")
+                        )
+
+    def test_process_with_closed_or_read_only_stderr(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "output"
+            path.write_bytes(b"unchanged")
+            for unbuffered in (False, True):
+                for args, _ in USAGE_ERRORS:
+                    command = self.command(*args, unbuffered=unbuffered)
+                    with self.subTest(stderr="closed pipe", unbuffered=unbuffered, args=args):
+                        read_fd, write_fd = os.pipe()
+                        os.close(read_fd)
+                        with os.fdopen(write_fd, "wb") as sink:
+                            result = subprocess.run(
+                                command, stdout=subprocess.PIPE, stderr=sink, timeout=30
+                            )
+                        self.assertEqual((result.returncode, result.stdout), (2, b""))
+                    with self.subTest(stderr="read-only", unbuffered=unbuffered, args=args):
+                        with path.open("rb") as sink:
+                            result = subprocess.run(
+                                command, stdout=subprocess.PIPE, stderr=sink, timeout=30
+                            )
+                        self.assertEqual((result.returncode, result.stdout), (2, b""))
+            self.assertEqual(path.read_bytes(), b"unchanged")
+
+    @unittest.skipUnless(
+        hasattr(os, "set_blocking") and hasattr(os, "get_blocking"),
+        "this interpreter cannot configure and detect nonblocking pipes",
+    )
+    def test_process_with_saturated_nonblocking_stderr(self) -> None:
+        missing_file = ("absent.csv", "absent.csv")
+        for unbuffered in (False, True):
+            for args in (*(args for args, _ in USAGE_ERRORS), missing_file):
+                with self.subTest(unbuffered=unbuffered, args=args):
+                    read_fd, write_fd = os.pipe()
+                    with os.fdopen(read_fd, "rb"), os.fdopen(write_fd, "wb") as sink:
+                        fill_nonblocking_pipe(write_fd)
+                        result = subprocess.run(
+                            self.command(*args, unbuffered=unbuffered),
+                            stdout=subprocess.PIPE, stderr=sink, timeout=30,
+                        )
+                    self.assertEqual((result.returncode, result.stdout), (2, b""))
+
+
+class ArgumentDiagnosticTests(unittest.TestCase):
+    """Rejected arguments cannot forge diagnostic lines or flood stderr."""
+
+    command = OutputDeliveryTests.command
+    run_usage = UsageErrorDeliveryTests.run_usage
+
+    def error_line(self, *args: str) -> str:
+        """Return the single line after the genuine usage text."""
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()):
+            usage = benchgate._build_parser().format_usage()
+        self.assertEqual(self.run_usage(err, *args), (2, ""))
+        text = err.getvalue()
+        self.assertTrue(text.startswith(usage) and text.endswith("\n"), repr(text[:300]))
+        line = text[len(usage):-1]
+        self.assertTrue(line.isprintable(), repr(line[:300]))
+        return line
+
+    def test_control_characters_are_escaped(self) -> None:
+        for character in ("\n", "\r", "\x1b", "\x85", "\u2028", "\u2029", "\u202e"):
+            argument = f"--flag{character}FAKE"
+            with self.subTest(character=repr(character)):
+                line = self.error_line("a.csv", "b.csv", argument)
+                self.assertTrue(line.endswith(f"error: unrecognized arguments: {argument!r}"), line)
+                line = self.error_line("a.csv", "b.csv", f"--json={character}FAKE")
+                self.assertIn(repr(f"{character}FAKE"), line)
+
+    def test_literal_escape_text_differs_from_the_character(self) -> None:
+        for character, literal in (("\n", "\\n"), ("\x1b", "\\x1b"), ("\u2028", "\\u2028")):
+            with self.subTest(literal=literal):
+                self.assertNotEqual(
+                    self.error_line("a.csv", "b.csv", f"--f{character}"),
+                    self.error_line("a.csv", "b.csv", f"--f{literal}"),
+                )
+
+    def test_long_and_numerous_arguments_are_bounded(self) -> None:
+        for argument in ("--" + "z" * 6_000, "--json=" + "z" * 6_000):
+            with self.subTest(argument=argument[:10]):
+                line = self.error_line("a.csv", "b.csv", argument)
+                self.assertIn("[truncated: 60", line)
+                self.assertLess(len(line), 500)
+        line = self.error_line("a.csv", "b.csv", *(f"--x{index}" for index in range(500)))
+        self.assertTrue(
+            line.endswith("unrecognized arguments: --x0 --x1 --x2 --x3 --x4 and 495 more"), line
+        )
+
+    def test_truncation_never_splits_an_escape(self) -> None:
+        for offset in range(12):
+            with self.subTest(offset=offset):
+                line = self.error_line("a", "b", "--json=" + "z" * offset + "\u2028" * 6_000)
+                shown = line.partition("argument '")[2].partition(" [truncated: ")[0]
+                self.assertRegex(shown, r"\Az*(?:\\u2028)+\Z")
+
+    def test_process_reproduction(self) -> None:
+        result = subprocess.run(
+            self.command("a.csv", "b.csv", "--flag\nFAKE: all metrics passed"),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertIn("--flag\\nFAKE", result.stderr)
+        self.assertFalse(any(line.startswith("FAKE") for line in result.stderr.splitlines()))
+
+
+class NamedBytes(io.BytesIO):
+    """File contents whose name may be one that the operating system forbids."""
+
+    def __init__(self, data: bytes, name: str) -> None:
+        super().__init__(data)
+        self.name = name
+
+
+class FilenameDiagnosticTests(unittest.TestCase):
+    """File names stay readable, on one line, bounded and distinguishable."""
+
+    command = OutputDeliveryTests.command
+    run_encoded = MetricIdentityOutputTests.run_encoded
+
+    HEADER = b"metric,value,direction\n"
+    INVALID_FILES = (
+        (HEADER + b'x,"1', "line 2: malformed CSV: unexpected end of data"),
+        (HEADER + b"\xff,1,lower\n", "invalid UTF-8: invalid start byte"),
+        (b"", "missing CSV header"),
+        (b"\nname,value\n", "line 2: expected header metric,value,direction"),
+        (HEADER + b"x,1\n", "line 2: expected 3 fields, found 2"),
+        (HEADER + b" ,1,lower\n", "line 2: blank metric name"),
+        (HEADER + b"x,1,lower\nx,1,lower\n",
+         "line 3: duplicate metric 'x', first seen on line 2"),
+        (HEADER + b"x,oops,lower\n", "line 2: metric 'x': invalid decimal value 'oops'"),
+        (HEADER + b"x,inf,lower\n", "line 2: metric 'x': value must be finite"),
+        (HEADER + b"x,0,lower\n", "line 2: metric 'x': value must be positive"),
+        (HEADER + b"x,1,up\n",
+         "line 2: metric 'x': invalid direction 'up', expected 'higher' or 'lower'"),
+        (HEADER, "no measurements after header on line 1"),
+    )
+
+    def load_error(self, name: str, data: bytes) -> str:
+        stream = io.TextIOWrapper(NamedBytes(data, name), encoding="utf-8-sig", newline="")
+        with patch.object(Path, "open", return_value=stream):
+            with self.assertRaises(InputError) as caught:
+                load_measurements(Path(name))
+        return str(caught.exception)
+
+    def open_error(self, name: str, error: OSError) -> InputError:
+        with (
+            patch.object(Path, "open", side_effect=error) as opened,
+            patch.object(Path, "is_dir", return_value=False),
+        ):
+            with self.assertRaises(InputError) as caught:
+                benchgate._load_input(Path(name))
+        opened.assert_called_once()
+        self.assertIs(caught.exception.__cause__, error)
+        return caught.exception
+
+    def test_ordinary_paths_are_unchanged_in_every_diagnostic(self) -> None:
+        for name in ("run 1.csv", "C:\\Users\\Jos\u00e9\\new\\table.csv", "/srv/\u5ef6\u8fdf.csv"):
+            shown = str(Path(name))
+            for data, detail in self.INVALID_FILES:
+                with self.subTest(name=name, detail=detail):
+                    self.assertEqual(self.load_error(shown, data), f"{shown}: {detail}")
+            error = self.open_error(name, FileNotFoundError(2, "No such file"))
+            self.assertEqual(str(error), f"{shown}: cannot read input: No such file")
+
+    def test_control_characters_stay_escaped_in_every_diagnostic(self) -> None:
+        name = "a\nbenchgate: PASS\r\x1b[2J\x85\u2028\u2029\u202e.csv"
+        for data, detail in self.INVALID_FILES:
+            with self.subTest(detail=detail):
+                self.assertEqual(self.load_error(name, data), f"{name!r}: {detail}")
+        error = self.open_error(name, FileNotFoundError(2, "No such file"))
+        self.assertEqual(str(error), f"{name!r}: cannot read input: No such file")
+
+    def test_long_paths_keep_both_ends_in_every_diagnostic(self) -> None:
+        name = "start-" + "d" * 6_000 + "-results.csv"
+        for data, detail in self.INVALID_FILES:
+            with self.subTest(detail=detail):
+                message = self.load_error(name, data)
+                self.assertTrue(message.startswith("'start-ddd"), message[:80])
+                self.assertIn("ddd-results.csv' [truncated: 6018 characters]: ", message)
+                self.assertTrue(message.endswith(detail), message[-80:])
+                self.assertLess(len(message), 500)
+
+    def test_path_preview_limit_boundary(self) -> None:
+        for length, truncated in ((240, False), (241, True)):
+            with self.subTest(length=length):
+                message = self.load_error("p" * length, b"")
+                self.assertEqual("[truncated: 241 characters]" in message, truncated)
+                self.assertEqual("p" * length in message, not truncated)
+
+    def test_truncation_never_splits_an_escape(self) -> None:
+        for offset in range(3):
+            name = "z" * offset + "\x1b\u2028\U000e0001" * 2_000
+            with self.subTest(offset=offset):
+                message = self.load_error(name, b"")
+                head, tail = message.partition(" [truncated: ")[0].split("...")
+                self.assertTrue(name.startswith(ast.literal_eval(head)))
+                self.assertTrue(name.endswith(ast.literal_eval(tail)))
+                self.assertTrue(message.isprintable())
+                self.assertLess(len(message), 2_600)
+
+    def test_operating_system_text_cannot_reintroduce_the_path(self) -> None:
+        name = "x\nFAKE" + "y" * 6_000
+        for error in (
+            OSError(f"cannot open {name}"),
+            OSError(None, None, name),
+            OSError(5, f"cannot open {name}", name),
+        ):
+            with self.subTest(error=type(error.strerror)):
+                message = str(self.open_error("a.csv", error))
+                self.assertTrue(message.startswith("a.csv: cannot read input: "))
+                self.assertTrue(message.isprintable(), repr(message[:100]))
+                self.assertIn("[truncated: ", message)
+                self.assertLess(len(message), 500)
+
+    def test_the_real_path_is_opened(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = write_measurements(Path(folder) / "x41 long name.csv", [("x", "1", "lower")])
+            # Even a path too long to display in full must be opened exactly as given.
+            with patch.object(benchgate, "_MAX_ARGUMENT_CHARACTERS", 10):
+                self.assertEqual(list(load_measurements(path)), ["x"])
+                with self.assertRaisesRegex(InputError, "truncated"):
+                    benchgate._load_input(path.with_name("absent.csv"))
+
+    def test_names_survive_each_encoding(self) -> None:
+        names = (
+            WAVE_DASH, "\\u301c", FULLWIDTH_TILDE, "\\uff5e", "\u00e9", "\\xe9", "\\\\xe9",
+            "\U0001f600", "\\U0001f600", "\n", "\\n", "\x1b", "\\x1b", "\u2028", "\\u2028",
+            "'", '"', "'\\xe9'", f"'{WAVE_DASH}'", "\"it's\"", "dir\\", f"dir\\{WAVE_DASH}",
+            "dir\\u301c", f"dir{WAVE_DASH}", f"\\u301c{WAVE_DASH}", f"{WAVE_DASH}\\u301c",
+            f"{WAVE_DASH}\n", "\\u301c\n", "\\x4", "\\x4\u00e9", " a", "a", "\udcff", "\\udcff",
+        )
+        # Path normalizes some spellings on Windows, so compare what it will display.
+        expected = {str(Path(name)) for name in names}
+        self.assertGreater(len(expected), 28)
+        for encoding in ("utf-8", "ascii", "cp1252", "cp932"):
+            shown = set()
+            for name in expected:
+                with (
+                    self.subTest(encoding=encoding, name=ascii(name)),
+                    patch.object(Path, "open", side_effect=FileNotFoundError(2, "gone")),
+                    patch.object(Path, "is_dir", return_value=False),
+                ):
+                    code, out, err = self.run_encoded(encoding, name, "b.csv")
+                    self.assertEqual((code, out), (2, ""))
+                    prefix, suffix = "benchgate: error: ", ": cannot read input: gone\n"
+                    self.assertTrue(err.startswith(prefix) and err.endswith(suffix), ascii(err))
+                    display = err[len(prefix):-len(suffix)]
+                    self.assertTrue(display.isprintable(), ascii(display))
+                    self.assertEqual(ascii(decode_displayed_name(display)), ascii(name))
+                    shown.add(display)
+            self.assertEqual(len(shown), len(expected), encoding)
+
+    def test_arguments_survive_each_encoding(self) -> None:
+        for encoding in ("ascii", "cp1252", "cp932"):
+            shown = set()
+            for argument in (f"--{WAVE_DASH}", "--\\u301c"):
+                raw = io.BytesIO()
+                err = io.TextIOWrapper(raw, encoding=encoding, newline="")
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    with self.assertRaises(SystemExit):
+                        benchgate.main(["a", "b", argument])
+                err.flush()
+                shown.add(raw.getvalue())
+            with self.subTest(encoding=encoding):
+                self.assertEqual(len(shown), 2)
+
+    def test_process_reproductions(self) -> None:
+        for encoding, name, literal in (
+            ("cp932", f"no{WAVE_DASH}.csv", "no\\u301c.csv"),
+            ("ascii", "no\u00e9.csv", "no\\xe9.csv"),
+            ("cp1252", "no\u5ef6.csv", "no\\u5ef6.csv"),
+        ):
+            # PYTHONIOENCODING needs the environment, so drop the shared -E flag.
+            errors = []
+            for argument in (name, literal, "no\nFAKE", "y" * 6_000):
+                command = [part for part in self.command(argument, "b.csv") if part != "-E"]
+                result = subprocess.run(
+                    command, env={**os.environ, "PYTHONIOENCODING": encoding},
+                    capture_output=True, timeout=30,
+                )
+                with self.subTest(encoding=encoding, argument=ascii(argument[:20])):
+                    self.assertEqual((result.returncode, result.stdout), (2, b""))
+                    self.assertEqual(len(result.stderr.splitlines()), 1)
+                    self.assertLess(len(result.stderr), 500)
+                errors.append(result.stderr)
+            with self.subTest(encoding=encoding):
+                self.assertNotEqual(errors[0], errors[1])

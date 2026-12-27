@@ -5,14 +5,15 @@ import csv
 import errno
 import json
 import os
+import re
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from decimal import MAX_EMAX, MIN_EMIN, Decimal, InvalidOperation, localcontext
 from functools import partial
 from pathlib import Path
-from typing import TextIO
+from typing import NoReturn, TextIO
 
 
 class InputError(ValueError):
@@ -23,6 +24,14 @@ class InputError(ValueError):
 # characters, and each compatibility category lists at most this many problems.
 _PREVIEW_CHARACTERS = 80
 _MAX_LISTED_PROBLEMS = 5
+# A path or other argument is shown whole up to this many characters. A longer one
+# keeps this many in total: the first third, then the end that names the file.
+_MAX_ARGUMENT_CHARACTERS = 240
+
+# Text that looks like an escape written by _faithful_character().
+_ENCODING_ESCAPE = re.compile(r"\\(?:x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8})")
+# One displayed character: a complete backslash escape or a character by itself.
+_DISPLAY_UNIT = re.compile(rf"{_ENCODING_ESCAPE.pattern}|\\.|.", re.DOTALL)
 
 
 def _preview(text: str) -> str:
@@ -37,6 +46,39 @@ def _listed(names: list[str]) -> str:
     shown = ", ".join(map(_preview, names[:_MAX_LISTED_PROBLEMS]))
     omitted = len(names) - _MAX_LISTED_PROBLEMS
     return f"[{shown}]" + (f" and {omitted} more" if omitted > 0 else "")
+
+
+def _display_argument(argument: str | Path) -> str:
+    """Show a path or other command-line argument on one line, bounded and unambiguous."""
+    text = str(argument)
+    if len(text) > _MAX_ARGUMENT_CHARACTERS:
+        head = _MAX_ARGUMENT_CHARACTERS // 3
+        tail = _MAX_ARGUMENT_CHARACTERS - head
+        # Slicing before repr() means no escape sequence can be cut in half.
+        return f"{text[:head]!r}...{text[-tail:]!r} [truncated: {len(text)} characters]"
+    # Unlike _display_name(), allow plain backslashes so Windows paths stay readable.
+    # Quote only those that could pass for an escape added by the output encoding.
+    is_plain = (
+        bool(text)
+        and text.isprintable()
+        and text == text.strip()
+        and not _ENCODING_ESCAPE.search(text)
+        and not text.startswith(("'", '"'))
+    )
+    return text if is_plain else repr(text)
+
+
+def _display_message(message: str) -> str:
+    """Make a library or system message printable and bounded, keeping escapes whole."""
+    printable = "".join(
+        character if character.isprintable() else repr(character)[1:-1]
+        for character in message
+    )
+    units = _DISPLAY_UNIT.findall(printable)
+    if len(units) <= _MAX_ARGUMENT_CHARACTERS:
+        return printable
+    shown = "".join(units[:_MAX_ARGUMENT_CHARACTERS])
+    return f"{shown} [truncated: {len(units)} characters]"
 
 
 @dataclass(frozen=True)
@@ -69,10 +111,13 @@ def _read_records(csv_file: TextIO) -> Iterator[tuple[int, list[str]]]:
             start_line = reader.line_num + 1
     except csv.Error as error:
         raise InputError(
-            f"{csv_file.name}: line {start_line}: malformed CSV: {error}"
+            f"{_display_argument(csv_file.name)}: line {start_line}: "
+            f"malformed CSV: {error}"
         ) from error
     except UnicodeDecodeError as error:
-        raise InputError(f"{csv_file.name}: invalid UTF-8: {error.reason}") from error
+        raise InputError(
+            f"{_display_argument(csv_file.name)}: invalid UTF-8: {error.reason}"
+        ) from error
 
 
 def _parse_value(text: str, source: str) -> Decimal:
@@ -92,20 +137,21 @@ def _parse_value(text: str, source: str) -> Decimal:
 def load_measurements(path: Path) -> dict[str, Measurement]:
     """Validate a benchmark CSV and index its measurements by metric name."""
     measurements: dict[str, Measurement] = {}
+    shown_path = _display_argument(path)
     with path.open(encoding="utf-8-sig", newline="") as csv_file:
         records = _read_records(csv_file)
         header = next(records, None)
         if header is None:
-            raise InputError(f"{path}: missing CSV header")
+            raise InputError(f"{shown_path}: missing CSV header")
 
         header_line, columns = header
         if columns != ["metric", "value", "direction"]:
             raise InputError(
-                f"{path}: line {header_line}: expected header metric,value,direction"
+                f"{shown_path}: line {header_line}: expected header metric,value,direction"
             )
 
         for row_number, fields in records:
-            location = f"{path}: line {row_number}"
+            location = f"{shown_path}: line {row_number}"
             if len(fields) != 3:
                 raise InputError(
                     f"{location}: expected 3 fields, found {len(fields)}"
@@ -136,7 +182,9 @@ def load_measurements(path: Path) -> dict[str, Measurement]:
             )
 
     if not measurements:
-        raise InputError(f"{path}: no measurements after header on line {header_line}")
+        raise InputError(
+            f"{shown_path}: no measurements after header on line {header_line}"
+        )
     return measurements
 
 
@@ -299,7 +347,7 @@ EXIT_OUTPUT_FAILURE = 3
 
 
 class _ArgumentParser(argparse.ArgumentParser):
-    """An argument parser whose help output reports delivery failures."""
+    """An argument parser with checked output and safe usage errors."""
 
     def print_help(self, file: TextIO | None = None) -> None:
         # argparse ignores write errors, so a lost help text would still exit 0.
@@ -308,6 +356,29 @@ class _ArgumentParser(argparse.ArgumentParser):
         if failure is not None:
             _write_text(sys.stderr, f"benchgate: help output failed: {failure}\n")
             self.exit(EXIT_OUTPUT_FAILURE)
+
+    def parse_args(
+        self,
+        args: Sequence[str] | None = None,
+        namespace: argparse.Namespace | None = None,
+    ) -> argparse.Namespace:
+        # argparse joins unknown arguments into its message unescaped, so list them here.
+        arguments, unknown = self.parse_known_args(args, namespace)
+        if unknown:
+            shown = " ".join(map(_display_argument, unknown[:_MAX_LISTED_PROBLEMS]))
+            omitted = len(unknown) - _MAX_LISTED_PROBLEMS
+            more = f" and {omitted} more" if omitted > 0 else ""
+            self._exit_with_usage(f"unrecognized arguments: {shown}{more}")
+        return arguments
+
+    def error(self, message: str) -> NoReturn:
+        self._exit_with_usage(_display_message(message))
+
+    def _exit_with_usage(self, message: str) -> NoReturn:
+        """Try to deliver usage and an already safe message, then always exit 2."""
+        # argparse would fall back to stdout or leave a failed buffer for shutdown.
+        _write_text(sys.stderr, f"{self.format_usage()}{self.prog}: error: {message}\n")
+        self.exit(EXIT_INVALID_INPUT)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -349,8 +420,13 @@ def _load_input(path: Path) -> dict[str, Measurement]:
             is_directory = path.is_dir()
         except OSError:
             is_directory = False
-        reason = "is a directory" if is_directory else (error.strerror or str(error))
-        raise InputError(f"{path}: cannot read input: {reason}") from error
+        if is_directory:
+            reason = "is a directory"
+        else:
+            reason = _display_message(error.strerror or str(error))
+        raise InputError(
+            f"{_display_argument(path)}: cannot read input: {reason}"
+        ) from error
 
 
 def _discard_failed_buffer(stream: TextIO, fd: int | None) -> None:
@@ -424,13 +500,7 @@ def _write_text(stream: TextIO | None, text: str) -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
     """Run the command line and return its exit status."""
-    try:
-        arguments = _build_parser().parse_args(argv)
-    except SystemExit as request:
-        if request.code == EXIT_INVALID_INPUT:
-            # argparse wrote the usage message itself. Finish its buffered output.
-            _write_text(sys.stderr, "")
-        raise
+    arguments = _build_parser().parse_args(argv)
     try:
         comparisons = compare_measurements(
             _load_input(arguments.baseline), _load_input(arguments.candidate)
