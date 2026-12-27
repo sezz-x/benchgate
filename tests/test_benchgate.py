@@ -2,6 +2,7 @@ import ast
 import csv
 import errno
 import io
+import itertools
 import json
 import os
 import random
@@ -2588,3 +2589,240 @@ class FilenameDiagnosticTests(unittest.TestCase):
                 errors.append(result.stderr)
             with self.subTest(encoding=encoding):
                 self.assertNotEqual(errors[0], errors[1])
+
+
+ACCEPTED_NUMBERS = (
+    "1", "+1", "42", "00012", "0.90", "+0.90", ".5", "+.5", "5.", "5.0", "1e3", "1E-10",
+    "1e+10", "+1.234e+100", "1e-1000000", "1e+1000000", "1e0005", "1e+999999999999999999",
+)
+# Decimal() itself rejects these, so its exception must stay attached as the cause.
+MALFORMED_NUMBERS = (
+    "", "oops", "++", "++1", "+-1", "-+1", "+", ".", "+.", "e5", ".e5", "1e", "1e+", "1e-",
+    "1 2", "1\t2", "1\u00a02", "1.2.3", "1,5", "0x10", "1e1.5", "1\x002", "1\x00", "\x001",
+    "\u22121", "1e\u22125", "1\uff0e5", "1\u066b5", "1e1000000000000000000",
+)
+# Decimal() accepts every one of these; only the ASCII grammar rejects them.
+NON_ASCII_GRAMMAR_NUMBERS = (
+    "1__2", "_1", "1_", "1_000", "1e_2", "+_1", "1._0", "1_.0", "1e1_0", "-1_0", "0_0",
+    "\uff11\uff12", "\u0661\u0662", "1\uff12", "\uff11.5", "1.\u0665", "1e\u0663",
+    "1e+\uff13", "-\uff11", "\uff10", "\U0001d7cf",
+)
+
+
+class NumericGrammarTests(unittest.TestCase):
+    """Measurement values are ASCII decimal numbers, positive and finite."""
+
+    def setUp(self) -> None:
+        folder = TemporaryDirectory(prefix="grammar ")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.path = self.folder / "values.csv"
+
+    def load_value(self, text: str, metric: str = "score") -> Decimal:
+        write_measurements(self.path, [(metric, text, "lower")])
+        return load_measurements(self.path)[metric].value
+
+    def value_error(self, text: str) -> tuple[str, BaseException | None]:
+        with self.assertRaises(InputError) as caught:
+            self.load_value(text)
+        prefix = f"{self.path}: line 2: metric 'score': "
+        message = str(caught.exception)
+        self.assertTrue(message.startswith(prefix), ascii(message))
+        return message[len(prefix):], caught.exception.__cause__
+
+    def test_accepts_ascii_decimal_notation_exactly(self) -> None:
+        for text in ACCEPTED_NUMBERS:
+            with self.subTest(text=text):
+                self.assertEqual(self.load_value(text).as_tuple(), Decimal(text).as_tuple())
+
+    def test_malformed_numbers_keep_message_and_cause(self) -> None:
+        for text in MALFORMED_NUMBERS:
+            with self.subTest(text=ascii(text)):
+                message, cause = self.value_error(text)
+                self.assertEqual(message, f"invalid decimal value {text!r}")
+                self.assertIsInstance(cause, InvalidOperation)
+
+    def test_lexical_violations_are_rejected_without_a_cause(self) -> None:
+        for text in NON_ASCII_GRAMMAR_NUMBERS:
+            with self.subTest(text=ascii(text)):
+                Decimal(text)  # The conversion alone would let this value through.
+                message, cause = self.value_error(text)
+                self.assertEqual(
+                    message, f"invalid decimal value {text!r}, expected ASCII decimal notation"
+                )
+                self.assertIsNone(cause)
+
+    def test_finite_and_positive_diagnostics_are_unchanged(self) -> None:
+        for texts, expected in (
+            (("NaN", "sNaN", "-NaN", "nan12", "Infinity", "-Infinity", "inf"), "finite"),
+            (("0", "-0", "+0.000", "-3", "-.5", "0e10", "-1e-1000000"), "positive"),
+        ):
+            for text in texts:
+                with self.subTest(text=text):
+                    self.assertEqual(self.value_error(text), (f"value must be {expected}", None))
+
+    def test_every_short_string_follows_the_grammar(self) -> None:
+        def digits(text: str) -> bool:
+            return text != "" and set(text) <= {"0", "1"}
+
+        def follows_grammar(text: str) -> bool:
+            mantissa, marker, exponent = text.replace("E", "e").partition("e")
+            whole, _, fraction = mantissa.removeprefix("+").partition(".")
+            if marker and not digits(exponent[1:] if exponent[:1] in ("+", "-") else exponent):
+                return False
+            return digits(whole + fraction)
+
+        for length in range(6):
+            for characters in itertools.product("01+.e_\u0661", repeat=length):
+                text = "".join(characters)
+                try:
+                    benchgate._parse_value(text, "source")
+                    accepted = True
+                except InputError as error:
+                    accepted = str(error) == "source: value must be positive"
+                self.assertEqual(accepted, follows_grammar(text), ascii(text))
+
+    def test_surrounding_whitespace_is_trimmed_but_never_embedded(self) -> None:
+        for space in (" ", "\t", "\u00a0", "\u3000", "\n"):
+            with self.subTest(space=ascii(space)):
+                self.assertEqual(self.load_value(f"{space}1.50{space}"), Decimal("1.50"))
+                self.assertIn("invalid decimal value", self.value_error(f"1{space}5")[0])
+
+    def test_blank_line_is_ignored_but_whitespace_only_record_is_rejected(self) -> None:
+        header = "metric,value,direction\n"
+        self.path.write_text(header + "\nx,1,lower\n\n", encoding="utf-8")
+        self.assertEqual(load_measurements(self.path)["x"].row_number, 3)
+        for record, detail in (("  ", "expected 3 fields, found 1"), (" , , ", "blank metric name")):
+            with self.subTest(record=record):
+                self.path.write_text(f"{header}x,1,lower\n{record}\n", encoding="utf-8")
+                with self.assertRaisesRegex(InputError, f"line 3: {detail}"):
+                    load_measurements(self.path)
+
+    def test_unicode_metric_names_with_digits_remain_valid(self) -> None:
+        for name in ("\u5ef6\u8fdf_\uff11", "\u0661_\u0662", "1_000"):
+            with self.subTest(name=ascii(name)):
+                self.assertEqual(self.load_value("1", metric=name), Decimal("1"))
+
+    def test_values_near_the_field_size_limit(self) -> None:
+        limit = csv.field_size_limit()
+        exact = "1." + "5" * (limit - 3) + "0"
+        self.assertEqual(self.load_value(exact).as_tuple(), Decimal(exact).as_tuple())
+        for text, preview, suffix in (
+            ("1" * (limit - 1) + "_", "1" * 80, ", expected ASCII decimal notation"),
+            ("1_" * (limit // 2), "1_" * 40, ", expected ASCII decimal notation"),
+            ("\uff11" * limit, "\uff11" * 80, ", expected ASCII decimal notation"),
+            ("1" * (limit - 1) + "x", "1" * 80, ""),
+            ("1e" + "9" * (limit - 2), "1e" + "9" * 78, ""),
+        ):
+            with self.subTest(start=ascii(text[:4]), end=ascii(text[-1])):
+                message, cause = self.value_error(text)
+                self.assertEqual(
+                    message,
+                    f"invalid decimal value {preview!r} [truncated: {limit} characters]{suffix}",
+                )
+                self.assertEqual(cause is None, bool(suffix))
+        with self.assertRaisesRegex(InputError, "field larger than field limit"):
+            self.load_value("1" * (limit + 1))
+        self.assertEqual(csv.field_size_limit(), limit)
+
+    def test_error_precedence(self) -> None:
+        for row, detail in (
+            (("", "1_0", "up"), "blank metric name"),
+            (("first", "1_0", "up"), "duplicate metric 'first'"),
+            (("score", "1_0", "up"), "expected ASCII decimal notation"),
+            (("score", "-1_0", "up"), "expected ASCII decimal notation"),
+            (("score", "1", "up"), "invalid direction 'up'"),
+        ):
+            with self.subTest(row=row):
+                write_measurements(self.path, [("first", "1", "lower"), row])
+                with self.assertRaisesRegex(InputError, f"line 3: .*{detail}"):
+                    load_measurements(self.path)
+
+    def test_command_line_in_both_modes(self) -> None:
+        baseline = write_measurements(self.folder / "base.csv", [("x", "+1.00", "lower")])
+        command = [sys.executable, "-B", "-E", str(APP), str(baseline), str(self.path)]
+        for text, code in (("1.05", 0), (".1051e1", 1), ("1_0", 2), ("\uff11", 2), ("1e", 2)):
+            write_measurements(self.path, [("x", text, "lower")])
+            for mode in ((), ("--json",)):
+                with self.subTest(text=ascii(text), mode=mode):
+                    result = subprocess.run([*command, *mode], capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    if code == 2:
+                        self.assertEqual(result.stdout, b"")
+                        self.assertEqual(len(result.stderr.splitlines()), 1)
+                        self.assertIn(b"line 2: metric 'x': invalid decimal value", result.stderr)
+                    else:
+                        self.assertEqual(result.stderr, b"")
+                    if mode and code != 2:
+                        metric = json.loads(result.stdout)["metrics"][0]
+                        self.assertEqual(metric["baseline"], "1.00")
+                        self.assertEqual(metric["candidate"], str(Decimal(text)))
+
+
+class DecimalContextIsolationTests(unittest.TestCase):
+    """Parsing neither obeys nor changes the caller's Decimal context."""
+
+    CASES = (
+        *((text, None) for text in ACCEPTED_NUMBERS),
+        *((text, "invalid decimal value") for text in ("oops", "1e", "1e1000000000000000000")),
+        *((text, "ASCII decimal notation") for text in ("1_000", "\uff11")),
+        *((text, "value must be finite") for text in ("NaN", "sNaN", "-Infinity")),
+        *((text, "value must be positive") for text in ("0", "-0.0", "-3")),
+    )
+
+    def check_all(self) -> None:
+        context = getcontext()
+        before = repr(context)
+        for text, problem in self.CASES:
+            with self.subTest(text=ascii(text), context=before):
+                try:
+                    value = benchgate._parse_value(text, "source")
+                except InputError as error:
+                    self.assertIsNotNone(problem, str(error))
+                    self.assertIn(problem, str(error))
+                    malformed = problem == "invalid decimal value"
+                    self.assertEqual(isinstance(error.__cause__, InvalidOperation), malformed)
+                else:
+                    self.assertIsNone(problem)
+                    self.assertEqual(value.as_tuple(), Decimal(text).as_tuple())
+                self.assertIs(getcontext(), context)
+                self.assertEqual(repr(context), before)
+
+    def test_invalid_operation_trap_and_flags(self) -> None:
+        for trapped in (True, False):
+            for flags in ([], [InvalidOperation], [Inexact, Rounded]):
+                with localcontext() as context:
+                    context.traps[InvalidOperation] = trapped
+                    context.clear_flags()
+                    for flag in flags:
+                        context.flags[flag] = True
+                    self.check_all()
+
+    def test_restrictive_precision_rounding_and_exponent_limits(self) -> None:
+        for trapped in (True, False):
+            with localcontext(
+                prec=1, rounding=ROUND_DOWN, Emin=-1, Emax=1, capitals=0, clamp=1
+            ) as context:
+                for signal in context.traps:
+                    context.traps[signal] = trapped
+                context.clear_flags()
+                self.check_all()
+
+    def test_complete_comparison_preserves_an_untrapped_context(self) -> None:
+        with localcontext(prec=1, rounding=ROUND_DOWN) as context:
+            context.traps[InvalidOperation] = False
+            context.clear_flags()
+            before = repr(context)
+            with TemporaryDirectory() as folder:
+                malformed = write_measurements(Path(folder) / "bad.csv", [("x", "1e", "lower")])
+                for path, code in (
+                    (EXAMPLES / "boundary.csv", 0), (EXAMPLES / "candidate.csv", 1), (malformed, 2)
+                ):
+                    with (
+                        self.subTest(name=path.name),
+                        redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err,
+                    ):
+                        code_seen = benchgate.main([str(EXAMPLES / "baseline.csv"), str(path)])
+                        self.assertEqual(code_seen, code)
+                        self.assertEqual("invalid decimal value '1e'" in err.getvalue(), code == 2)
+                        self.assertEqual(repr(context), before)

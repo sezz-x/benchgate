@@ -10,7 +10,14 @@ import stat
 import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from decimal import MAX_EMAX, MIN_EMIN, Decimal, InvalidOperation, localcontext
+from decimal import (
+    MAX_EMAX,
+    MIN_EMIN,
+    Context,
+    Decimal,
+    InvalidOperation,
+    localcontext,
+)
 from functools import partial
 from pathlib import Path
 from typing import NoReturn, TextIO
@@ -120,15 +127,27 @@ def _read_records(csv_file: TextIO) -> Iterator[tuple[int, list[str]]]:
         ) from error
 
 
+# Decimal() also accepts underscores and every Unicode digit; measurements do not.
+_ASCII_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
 def _parse_value(text: str, source: str) -> Decimal:
-    """Parse a finite, strictly positive decimal without rounding."""
+    """Parse a finite, strictly positive ASCII decimal without rounding."""
     try:
-        value = Decimal(text)
+        # A fresh context keeps the caller's traps and flags out of the conversion.
+        # Decimal(text) is exact: it never rounds to a context's precision.
+        with localcontext(Context(traps=[InvalidOperation])):
+            value = Decimal(text)
     except InvalidOperation as error:
         raise InputError(f"{source}: invalid decimal value {_preview(text)}") from error
 
     if not value.is_finite():
         raise InputError(f"{source}: value must be finite")
+    if not _ASCII_NUMBER.fullmatch(text):
+        raise InputError(
+            f"{source}: invalid decimal value {_preview(text)}, "
+            "expected ASCII decimal notation"
+        )
     if value <= 0:
         raise InputError(f"{source}: value must be positive")
     return value
