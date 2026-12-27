@@ -1,5 +1,7 @@
 # BenchGate
 
+[![CI](https://github.com/sezz-x/benchgate/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sezz-x/benchgate/actions/workflows/ci.yml)
+
 BenchGate is a small Python command-line tool that compares two CSV files of benchmark results and fails when any metric is more than 5% worse than its baseline.
 
 ## The problem it solves
@@ -20,9 +22,9 @@ BenchGate turns that comparison into a repeatable check. You provide the measure
 
 ## Requirements
 
-Python 3.11 or newer. There is nothing to install.
+Python 3.11 is the minimum requirement. There is nothing to install.
 
-The test suites have been run with Python 3.12 and 3.14 on Windows and with Python 3.12 and 3.13 on Linux. Python 3.11 and macOS have not been tested yet.
+Both test suites passed in GitHub Actions on Ubuntu and Windows with Python 3.11, 3.12, 3.13 and 3.14. macOS remains unverified.
 
 ## Getting started
 
@@ -215,7 +217,7 @@ Practical advice:
 - Produce both files on comparable hardware and under similar conditions. BenchGate cannot tell noise from a real change.
 - Think about when you replace the baseline. If it moves after every change, a series of small slowdowns can each stay within 5%.
 - In a shell pipeline such as `python benchgate.py ... | tee report.txt`, the shell normally returns the exit code of the last command, not BenchGate's.
-- Nonblocking output pipes are not supported and produce exit code `3`.
+- Nonblocking output pipes are unsupported. When a nonblocking output pipe is detected, BenchGate exits with code 3.
 
 ## Continuous integration
 
@@ -228,7 +230,7 @@ The GitHub Actions workflow in [`.github/workflows/ci.yml`](.github/workflows/ci
 
 It is set to start on pushes to `main`, on pull requests that target `main`, and manually. A failure in one environment does not stop the others.
 
-This describes what is configured, not what has passed: no hosted run has been recorded yet. The environments verified so far are listed under [Requirements](#requirements), and Python 3.11 stays unverified until a run with it succeeds.
+All eight jobs passed in the first hosted CI run.
 
 ## Running the tests
 
@@ -247,11 +249,13 @@ The first command runs the unit tests and the second runs the independent accept
 benchgate.py              The complete application
 tests/test_benchgate.py   Unit and regression tests
 checks/test_cli.py        Independent acceptance checks
+.github/workflows/ci.yml  GitHub Actions CI workflow
 examples/                 Synthetic sample CSV files
 SPEC.md                   Behaviour specification
 AGENTS.md                 Working agreement for coding assistants
 CONTRIBUTING.md           Development guide
 CHANGELOG.md              Notable changes
+LICENSE                   zlib License
 ```
 
 ## Known limitations
@@ -266,3 +270,13 @@ CHANGELOG.md              Notable changes
 ## AI-assisted development
 
 BenchGate was developed with substantial help from AI coding assistants, including its code, tests and documentation. The maintainer directed the work in reviewed steps, and automated tests and separate verification passes were used to check it. As with any software, please evaluate it for your own use and report any problems you find.
+
+## Author
+
+[Souvik Maitra](https://github.com/sezz-x) is the original creator and maintainer of BenchGate.
+
+[Original repository](https://github.com/sezz-x/benchgate)
+
+## License
+
+BenchGate is licensed under the [zlib License](LICENSE). You must not misrepresent the original authorship. Clearly mark modified source versions and keep the license notice intact in source distributions.

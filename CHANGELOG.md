@@ -17,6 +17,7 @@ No version has been released yet. This section describes the work completed so f
 - Exit codes for no regression (`0`), regression (`1`), invalid input or usage (`2`) and failed output (`3`).
 - README, contribution guide and this changelog.
 - GitHub Actions workflow configured to run both test suites on Linux and Windows with Python 3.11 to 3.14.
+- Adopted the [zlib License](LICENSE).
 
 ### Fixed
 
@@ -26,9 +27,11 @@ No version has been released yet. This section describes the work completed so f
 - Different names stay distinguishable when the output encoding cannot represent all of their characters.
 - Reading measurements no longer depends on or changes the caller's decimal context.
 - Help and usage output work with the colored `argparse` output of Python 3.14, including when stdout is unavailable.
+- Clarified in the README that BenchGate exits with code `3` when it detects a nonblocking output pipe.
 
 ### Testing
 
 - Unit and regression tests for parsing, comparison, reports, error messages and output delivery, including real subprocesses with broken streams.
 - Independent acceptance checks, kept separate from the unit tests.
 - Regression tests for faults that deliberate code mutations showed were previously undetected: limited comparison precision, shortened text reports and altered carriage returns in metric names.
+- All eight hosted GitHub Actions jobs passed on Ubuntu and Windows with Python 3.11, 3.12, 3.13 and 3.14.
