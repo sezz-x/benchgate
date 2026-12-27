@@ -2593,13 +2593,13 @@ class FilenameDiagnosticTests(unittest.TestCase):
 
 ACCEPTED_NUMBERS = (
     "1", "+1", "42", "00012", "0.90", "+0.90", ".5", "+.5", "5.", "5.0", "1e3", "1E-10",
-    "1e+10", "+1.234e+100", "1e-1000000", "1e+1000000", "1e0005", "1e+999999999999999999",
+    "1e+10", "+1.234e+100", "1e-1000000", "1e+1000000", "1e0005", f"1e+{MAX_EMAX}",
 )
 # Decimal() itself rejects these, so its exception must stay attached as the cause.
 MALFORMED_NUMBERS = (
     "", "oops", "++", "++1", "+-1", "-+1", "+", ".", "+.", "e5", ".e5", "1e", "1e+", "1e-",
     "1 2", "1\t2", "1\u00a02", "1.2.3", "1,5", "0x10", "1e1.5", "1\x002", "1\x00", "\x001",
-    "\u22121", "1e\u22125", "1\uff0e5", "1\u066b5", "1e1000000000000000000",
+    "\u22121", "1e\u22125", "1\uff0e5", "1\u066b5", f"1e{MAX_EMAX + 1}",
 )
 # Decimal() accepts every one of these; only the ASCII grammar rejects them.
 NON_ASCII_GRAMMAR_NUMBERS = (
@@ -2764,7 +2764,7 @@ class DecimalContextIsolationTests(unittest.TestCase):
 
     CASES = (
         *((text, None) for text in ACCEPTED_NUMBERS),
-        *((text, "invalid decimal value") for text in ("oops", "1e", "1e1000000000000000000")),
+        *((text, "invalid decimal value") for text in ("oops", "1e", f"1e{MAX_EMAX + 1}")),
         *((text, "ASCII decimal notation") for text in ("1_000", "\uff11")),
         *((text, "value must be finite") for text in ("NaN", "sNaN", "-Infinity")),
         *((text, "value must be positive") for text in ("0", "-0.0", "-3")),
@@ -2826,3 +2826,223 @@ class DecimalContextIsolationTests(unittest.TestCase):
                         self.assertEqual(code_seen, code)
                         self.assertEqual("invalid decimal value '1e'" in err.getvalue(), code == 2)
                         self.assertEqual(repr(context), before)
+
+
+class HighPrecisionThresholdTests(unittest.TestCase):
+    """The 5% rule stays exact far beyond the precision of common decimal formats."""
+
+    # name: (direction, baseline, candidate, regressed), with every number written out.
+    CASES = {
+        "higher_above": ("higher", "1", "0.95" + "0" * 57 + "1", False),
+        "higher_at": ("higher", "1", "0.95", False),
+        "higher_below": ("higher", "1", "0.94" + "9" * 58, True),
+        "lower_above": ("lower", "1", "1.05" + "0" * 57 + "1", True),
+        "lower_at": ("lower", "1", "1.05", False),
+        "lower_below": ("lower", "1", "1.04" + "9" * 58, False),
+    }
+
+    @staticmethod
+    def long_baseline_cases() -> dict[str, tuple[str, str, str, bool]]:
+        """Derive thresholds of a 60-digit baseline with exact integer arithmetic."""
+        digits = int("1234567890" * 5 + "1234567891")
+
+        def with_places(number: int, places: int) -> str:
+            text = str(number)
+            return f"{text[:-places]}.{text[-places:]}"
+
+        baseline = with_places(digits, 59)
+        cases = {}
+        for direction, percent, failing_step in (("lower", 105, 1), ("higher", 95, -1)):
+            for step in (-1, 0, 1):
+                # Multiplying by a percentage adds two decimal places.
+                candidate = with_places(digits * percent + step, 61)
+                cases[f"long_{direction}_{step + 1}"] = (
+                    direction, baseline, candidate, step == failing_step
+                )
+        return cases
+
+    def assert_exact_verdicts(self, cases: dict[str, tuple[str, str, str, bool]]) -> None:
+        for name, (direction, before, after, regressed) in cases.items():
+            with self.subTest(name=name):
+                baseline = {name: Measurement(Decimal(before), direction, 2)}
+                candidate = {name: Measurement(Decimal(after), direction, 2)}
+                [result] = compare_measurements(baseline, candidate)
+                self.assertIs(result.regressed, regressed)
+                self.assertIs(result.baseline, baseline[name])
+                self.assertIs(result.candidate, candidate[name])
+                self.assertEqual(str(result.baseline.value), before)
+                self.assertEqual(str(result.candidate.value), after)
+
+    def test_neighbors_of_the_threshold_at_sixty_places(self) -> None:
+        self.assert_exact_verdicts(self.CASES)
+
+    def test_neighbors_of_a_sixty_digit_baseline_threshold(self) -> None:
+        self.assert_exact_verdicts(self.long_baseline_cases())
+
+    def test_low_caller_precision_does_not_affect_verdicts(self) -> None:
+        with localcontext(prec=5, rounding=ROUND_DOWN) as context:
+            before = repr(context)
+            self.assert_exact_verdicts({**self.CASES, **self.long_baseline_cases()})
+            self.assertEqual(repr(context), before)
+
+    def test_command_line_json_is_exact(self) -> None:
+        cases = {**self.CASES, **self.long_baseline_cases()}
+        passing = {name: case for name, case in cases.items() if not case[3]}
+        for selected, code in ((cases, 1), (passing, 0)):
+            with self.subTest(code=code), TemporaryDirectory() as folder:
+                paths = [
+                    write_measurements(
+                        Path(folder) / f"{column}.csv",
+                        [(name, case[column], case[0]) for name, case in selected.items()],
+                    )
+                    for column in (1, 2)
+                ]
+                result = subprocess.run(
+                    [sys.executable, "-B", str(APP), *map(str, paths), "--json"],
+                    capture_output=True, timeout=30,
+                )
+                self.assertEqual((result.returncode, result.stderr), (code, b""))
+                report = json.loads(result.stdout)
+                self.assertEqual(
+                    report["regressions"], sorted(name for name in selected if selected[name][3])
+                )
+                self.assertEqual(
+                    {
+                        entry["metric"]: (
+                            entry["direction"], entry["baseline"],
+                            entry["candidate"], entry["regressed"],
+                        )
+                        for entry in report["metrics"]
+                    },
+                    selected,
+                )
+
+
+class LargeTextReportTests(unittest.TestCase):
+    """A long text report must contain every row, not only the first ones."""
+
+    COUNT = 1500
+    REGRESSED_INDEX = 1234  # Also its position in the alphabetically sorted report.
+
+    def test_every_row_is_delivered_in_order(self) -> None:
+        expected = []
+        for index in range(self.COUNT):
+            before = str(1000 + index)
+            regressed = index == self.REGRESSED_INDEX
+            expected.append([
+                f"metric_{index:04d}", before, "9999" if regressed else before,
+                "higher" if index % 2 else "lower", "FAIL" if regressed else "PASS",
+            ])
+        with TemporaryDirectory() as folder:
+            paths = []
+            for column, seed in ((1, 11), (2, 22)):
+                rows = [(row[0], row[column], row[3]) for row in expected]
+                random.Random(seed).shuffle(rows)
+                paths.append(str(write_measurements(Path(folder) / f"{column}.csv", rows)))
+            for flags in ((), ("-u",)):
+                with self.subTest(flags=flags):
+                    result = subprocess.run(
+                        [sys.executable, "-B", *flags, str(APP), *paths],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual((result.returncode, result.stderr), (1, ""))
+                    self.assertTrue(result.stdout.endswith("\n"))
+                    header, *rows = [line.split() for line in result.stdout[:-1].split("\n")]
+                    self.assertEqual(header, TEXT_HEADINGS)
+                    self.assertEqual(len(rows), self.COUNT, "one row per metric")
+                    # Rows are compared singly so that a failure names one row, not 1500.
+                    for row, expected_row in zip(rows, expected):
+                        self.assertEqual(row, expected_row)
+
+
+class StandaloneCarriageReturnTests(unittest.TestCase):
+    """CR, LF and CRLF inside quoted names are three different names."""
+
+    CR, LF, CRLF = "a\rb", "a\nb", "a\r\nb"
+    SORTED = [LF, CRLF, CR]
+    RECORD_ENDS = (b"\n", b"\r\n", b"\r")
+
+    def setUp(self) -> None:
+        folder = TemporaryDirectory(prefix="carriage return ")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def write_raw(self, name: str, rows: list[tuple[str, str]], record_end: bytes) -> Path:
+        """Write bytes directly, so that no text layer can translate a newline."""
+        records = [b'"%s",%s,lower' % (metric.encode(), value.encode()) for metric, value in rows]
+        data = record_end.join([b"metric,value,direction", *records, b""])
+        path = self.folder / name
+        path.write_bytes(data)
+        self.assertEqual(path.read_bytes(), data)
+        return path
+
+    def pair(self, record_end: bytes) -> tuple[Path, Path]:
+        """Only the CR name regresses; the rows are in different orders."""
+        return (
+            self.write_raw(
+                "base.csv", [(self.CR, "1"), (self.LF, "2"), (self.CRLF, "3")], record_end
+            ),
+            self.write_raw(
+                "cand.csv", [(self.CRLF, "3"), (self.CR, "1.5"), (self.LF, "2")], record_end
+            ),
+        )
+
+    def test_names_values_and_line_numbers_stay_distinct(self) -> None:
+        for record_end in self.RECORD_ENDS:
+            with self.subTest(record_end=record_end):
+                baseline, candidate = map(load_measurements, self.pair(record_end))
+                self.assertEqual(
+                    baseline,
+                    {
+                        self.CR: Measurement(Decimal("1"), "lower", 2),
+                        self.LF: Measurement(Decimal("2"), "lower", 4),
+                        self.CRLF: Measurement(Decimal("3"), "lower", 6),
+                    },
+                )
+                self.assertEqual(
+                    [(item.metric, item.regressed)
+                     for item in compare_measurements(baseline, candidate)],
+                    [(self.LF, False), (self.CRLF, False), (self.CR, True)],
+                )
+
+    def test_names_differing_only_in_line_break_are_incompatible(self) -> None:
+        names = (self.CR, self.LF, self.CRLF)
+        for before, after in itertools.permutations(names, 2):
+            with self.subTest(before=before, after=after):
+                paths = [
+                    self.write_raw(f"{index}.csv", [(name, "1")], b"\n")
+                    for index, name in enumerate((before, after))
+                ]
+                with self.assertRaises(InputError) as caught:
+                    compare_measurements(*map(load_measurements, paths))
+                self.assertEqual(
+                    str(caught.exception),
+                    f"missing from candidate: [{before!r}]\nunexpected in candidate: [{after!r}]",
+                )
+
+    def test_command_line_reports_are_safe_and_exact(self) -> None:
+        for record_end in self.RECORD_ENDS:
+            command = [sys.executable, "-B", str(APP), *map(str, self.pair(record_end))]
+            with self.subTest(record_end=record_end, mode="text"):
+                result = subprocess.run(command, capture_output=True, timeout=30)
+                self.assertEqual((result.returncode, result.stderr), (1, b""))
+                # Undo only the platform's own line ending; any other CR came from a name.
+                output = result.stdout.replace(os.linesep.encode(), b"\n")
+                self.assertNotIn(b"\r", output)
+                self.assertEqual(
+                    [line.split() for line in output.decode().split("\n")[1:-1]],
+                    [
+                        [r"'a\nb'", "2", "2", "lower", "PASS"],
+                        [r"'a\r\nb'", "3", "3", "lower", "PASS"],
+                        [r"'a\rb'", "1", "1.5", "lower", "FAIL"],
+                    ],
+                )
+            with self.subTest(record_end=record_end, mode="json"):
+                result = subprocess.run([*command, "--json"], capture_output=True, timeout=30)
+                self.assertEqual((result.returncode, result.stderr), (1, b""))
+                report = json.loads(result.stdout)
+                self.assertEqual(report["regressions"], [self.CR])
+                self.assertEqual([entry["metric"] for entry in report["metrics"]], self.SORTED)
+                self.assertEqual(
+                    [entry["candidate"] for entry in report["metrics"]], ["2", "3", "1.5"]
+                )
