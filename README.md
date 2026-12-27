@@ -22,7 +22,7 @@ BenchGate turns that comparison into a repeatable check. You provide the measure
 
 Python 3.11 or newer. There is nothing to install.
 
-The test suites have been run with Python 3.14 on Windows and with Python 3.12 and 3.13 on Linux. Python 3.11 and macOS have not been tested yet.
+The test suites have been run with Python 3.12 and 3.14 on Windows and with Python 3.12 and 3.13 on Linux. Python 3.11 and macOS have not been tested yet.
 
 ## Getting started
 
@@ -217,7 +217,18 @@ Practical advice:
 - In a shell pipeline such as `python benchgate.py ... | tee report.txt`, the shell normally returns the exit code of the last command, not BenchGate's.
 - Nonblocking output pipes are not supported and produce exit code `3`.
 
-This repository does not currently include a hosted CI configuration.
+## Continuous integration
+
+The GitHub Actions workflow in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) is configured to run the unit tests and the acceptance checks in eight separate environments:
+
+| Runner | Python versions |
+|---|---|
+| `ubuntu-latest` | 3.11, 3.12, 3.13, 3.14 |
+| `windows-latest` | 3.11, 3.12, 3.13, 3.14 |
+
+It is set to start on pushes to `main`, on pull requests that target `main`, and manually. A failure in one environment does not stop the others.
+
+This describes what is configured, not what has passed: no hosted run has been recorded yet. The environments verified so far are listed under [Requirements](#requirements), and Python 3.11 stays unverified until a run with it succeeds.
 
 ## Running the tests
 

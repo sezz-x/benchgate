@@ -16,6 +16,7 @@ No version has been released yet. This section describes the work completed so f
 - An aligned text report and a JSON report (`--json`), both sorted by metric name. JSON values are strings, to preserve precision.
 - Exit codes for no regression (`0`), regression (`1`), invalid input or usage (`2`) and failed output (`3`).
 - README, contribution guide and this changelog.
+- GitHub Actions workflow configured to run both test suites on Linux and Windows with Python 3.11 to 3.14.
 
 ### Fixed
 
