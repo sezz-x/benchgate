@@ -4,7 +4,7 @@ Notable changes to BenchGate are recorded in this file. Its structure is based o
 
 ## [Unreleased]
 
-No version has been released yet. This section describes the work completed so far.
+## [0.1.0] - 2026-12-27
 
 ### Added
 
